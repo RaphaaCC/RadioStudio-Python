@@ -13,6 +13,34 @@ from .audio_paths import audio_path_key
 
 DAY_NAMES = ("Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom")
 FILTER_FIELDS = ("title", "artist", "album", "albumartist", "genre", "composer", "year", "path")
+FILTER_TEXT_FIELDS = (
+    "genres", "genre", "artists", "artist", "include_keywords", "exclude_keywords",
+)
+FILTER_CONFIG_FIELDS = set(FILTER_TEXT_FIELDS) | {
+    "year_from", "year_to", "keyword_fields",
+}
+
+
+def valid_filter_config(filters) -> bool:
+    """Return whether a saved AutoDJ/collection filter has a known shape."""
+    if not isinstance(filters, dict) or not set(filters).issubset(FILTER_CONFIG_FIELDS):
+        return False
+    if any(key in filters and (not isinstance(filters[key], str)
+                               or len(filters[key]) > 512)
+           for key in FILTER_TEXT_FIELDS):
+        return False
+    for key in ("year_from", "year_to"):
+        if key in filters and (type(filters[key]) is not int
+                               or not 0 <= filters[key] <= 9999):
+            return False
+    if (filters.get("year_from", 0) and filters.get("year_to", 0)
+            and filters["year_from"] > filters["year_to"]):
+        return False
+    keyword_fields = filters.get("keyword_fields", [])
+    return (isinstance(keyword_fields, (list, tuple, set))
+            and len(keyword_fields) <= len(FILTER_FIELDS)
+            and all(isinstance(field, str) and field in FILTER_FIELDS
+                    for field in keyword_fields))
 
 
 def active_program(programs, now: datetime | None = None):
@@ -60,9 +88,15 @@ def active_program(programs, now: datetime | None = None):
             applies = minute < end and (now.weekday() - 1) % 7 in days
             duration = (1440 - start) + end
         if applies:
-            try:
-                priority = int(block.get("priority", 0))
-            except (TypeError, ValueError, OverflowError):
+            raw_priority = block.get("priority", 0)
+            if type(raw_priority) is int:
+                priority = raw_priority
+            elif isinstance(raw_priority, str) and raw_priority.lstrip("-").isdigit():
+                try:
+                    priority = int(raw_priority)
+                except (ValueError, OverflowError):
+                    priority = 0
+            else:
                 priority = 0
             matches.append((priority, -duration, -index, block))
     return max(matches, default=(0, 0, 0, None))[-1]
@@ -123,7 +157,10 @@ def reserve_track(history, track, *, now=None) -> None:
 
 
 def filter_tracks(tracks, filters):
-    filters = filters if isinstance(filters, dict) else {}
+    # A malformed persisted filter must not silently become an unfiltered
+    # block and broaden AutoDJ playback to the full source catalog.
+    if not valid_filter_config(filters):
+        return []
     genres = _tokens(filters.get("genres") or filters.get("genre"))
     genre_set = {genre.casefold() for genre in genres}
     artists = {token.casefold() for token in _tokens(filters.get("artists") or filters.get("artist"))}

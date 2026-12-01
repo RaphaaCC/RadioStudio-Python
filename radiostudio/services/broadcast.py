@@ -76,6 +76,33 @@ class PortInUseError(OSError):
 
 class ExclusiveHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = False
+    request_queue_size = 16
+    MAX_CONCURRENT_CLIENTS = 32
+
+    def __init__(self, server_address, request_handler_class):
+        self._request_slots = threading.BoundedSemaphore(self.MAX_CONCURRENT_CLIENTS)
+        super().__init__(server_address, request_handler_class)
+
+    def process_request(self, request, client_address):
+        # Listener count limits only audio streams. Status, cover, and idle
+        # connection requests also run in handler threads, so cap those too.
+        if not self._request_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -257,8 +284,9 @@ class LocalStreamServer:
         owner = self
 
         def icy_header(value):
-            return str(value).replace("\r", " ").replace("\n", " ").encode(
-                "latin-1", "replace").decode("latin-1")
+            text = "".join(" " if ord(char) < 32 or ord(char) == 127 else char
+                           for char in str(value))
+            return text[:256].encode("latin-1", "replace").decode("latin-1")
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.0"
@@ -349,8 +377,15 @@ class LocalStreamServer:
                                 self.wfile.write(part)
                                 until_metadata -= len(part)
                                 if until_metadata == 0:
-                                    title = owner.title.replace("'", " ")
-                                    payload = f"StreamTitle='{title}';".encode("utf-8")[:4080]
+                                    title = owner.title.replace("'", " ").encode("utf-8")
+                                    prefix = b"StreamTitle='"
+                                    suffix = b"';"
+                                    # Keep the ICY metadata block syntactically
+                                    # complete and valid UTF-8 even when a file
+                                    # tag contains an unusually long title.
+                                    title = title[:4080 - len(prefix) - len(suffix)]
+                                    title = title.decode("utf-8", "ignore").encode("utf-8")
+                                    payload = prefix + title + suffix
                                     length = (len(payload) + 15) // 16
                                     self.wfile.write(bytes([length]) + payload.ljust(length * 16, b"\0"))
                                     until_metadata = 8192
@@ -520,12 +555,14 @@ class RemoteSink:
                 if not self._track_connect_socket(generation, sock):
                     raise ConnectionError("Tentativa de conexão cancelada")
             sock.settimeout(8)
+            clean_header = lambda value: "".join(
+                " " if ord(char) < 32 or ord(char) == 127 else char
+                for char in str(value or "")).strip()[:256]
             if profile["kind"] == "icecast":
                 stage = "enviar a solicitação ao Icecast"
                 mount = "/" + profile["mount"].lstrip("/")
                 auth = base64.b64encode(f"{profile.get('user') or 'source'}:{self.password}".encode()).decode()
                 host_header = f"[{host}]" if ":" in host else host
-                clean_header = lambda value: str(value or "").replace("\r", " ").replace("\n", " ").strip()
                 headers = [f"PUT {quote(mount, safe='/')} HTTP/1.1",
                            f"Host: {host_header}:{port}",
                            f"Authorization: Basic {auth}", "Content-Type: audio/mpeg",
@@ -580,9 +617,9 @@ class RemoteSink:
                 response = bytes(response)
                 if not response.startswith((b"OK", b"ICY")):
                     raise ConnectionError(response.decode("latin-1", "replace").strip())
-                headers = [f"icy-name:{profile.get('station', '')}",
-                           f"icy-genre:{profile.get('genre', '')}",
-                           f"icy-url:{profile.get('url', '')}",
+                headers = [f"icy-name:{clean_header(profile.get('station'))}",
+                           f"icy-genre:{clean_header(profile.get('genre'))}",
+                           f"icy-url:{clean_header(profile.get('url'))}",
                            f"icy-br:{profile.get('bitrate', 128)}", "icy-pub:0", ""]
                 stage = "enviar os metadados SHOUTcast"
                 sock.sendall(("\n".join(headers) + "\n").encode("utf-8"))

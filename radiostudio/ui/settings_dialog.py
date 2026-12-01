@@ -23,6 +23,10 @@ from .studio_widgets import WAVEFORM_STYLES
 from ..services.audio_inputs import INPUT_CHANNELS, INPUT_LABELS, audio_device_key
 from ..services.process_priority import PROCESS_PRIORITY_OPTIONS
 from ..services.control_api import API_DEFAULT_PORT, api_connection_addresses, parse_allowed_origins
+from ..services.mcp_server import (
+    MCP_DEFAULT_PORT, MCP_GROUPS, MCP_GROUP_LABELS, generate_mcp_token,
+    validate_bind_host,
+)
 from ..services.discord_presence import (
     ACTIVITY_TYPES, STATUS_DISPLAY_TYPES, unknown_presence_placeholders,
     validate_public_button_url, validate_public_cover_url,
@@ -79,6 +83,9 @@ class SettingsDialog(QDialog):
                  control_api_username: str = "",
                  control_api_password_configured: bool = False,
                  control_api_token: str = "",
+                 mcp_config: dict | None = None,
+                 mcp_token: str = "",
+                 mcp_running: bool = False,
                  metadata_edit_default_target: str = "internal"):
         super().__init__(parent)
         apply_app_icon(self)
@@ -282,6 +289,75 @@ class SettingsDialog(QDialog):
             self.generate_control_api_token()
         api_layout.addStretch()
         tabs.addTab(api_page, translate("API"))
+
+        mcp_page = QWidget()
+        mcp_layout = QVBoxLayout(mcp_page)
+        mcp_intro = QLabel(translate(
+            "Servidor MCP para agentes de IA. Ele fica desligado por padrão e só deve ser usado por uma VPN privada. Ações dos grupos habilitados são executadas sem confirmação individual."))
+        mcp_intro.setWordWrap(True)
+        mcp_layout.addWidget(mcp_intro)
+        mcp_config = dict(mcp_config or {})
+        self.mcp_enabled = QCheckBox(translate("Ativar servidor MCP"))
+        self.mcp_enabled.setChecked(mcp_config.get("enabled") is True)
+        mcp_layout.addWidget(self.mcp_enabled)
+        mcp_form = QFormLayout()
+        self.mcp_bind_host = QLineEdit(str(mcp_config.get("bind_host", "127.0.0.1")))
+        self.mcp_bind_host.setMaxLength(64)
+        self.mcp_bind_host.setPlaceholderText(translate("127.0.0.1 ou endereço IPv4 privado da VPN"))
+        mcp_form.addRow(translate("Endereço local para escutar"), self.mcp_bind_host)
+        self.mcp_port = QSpinBox()
+        self.mcp_port.setRange(1, 65535)
+        try:
+            saved_mcp_port = int(mcp_config.get("port", MCP_DEFAULT_PORT))
+        except (TypeError, ValueError, OverflowError):
+            saved_mcp_port = MCP_DEFAULT_PORT
+        self.mcp_port.setValue(min(65535, max(1, saved_mcp_port)))
+        mcp_form.addRow(translate("Porta MCP"), self.mcp_port)
+        token_row = QHBoxLayout()
+        self.mcp_token = QLineEdit(str(mcp_token or ""))
+        self.mcp_token.setReadOnly(True)
+        self.mcp_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self._mcp_token_changed = False
+        token_row.addWidget(self.mcp_token, 1)
+        self.mcp_generate_token = QPushButton(translate("Gerar token"))
+        self.mcp_generate_token.clicked.connect(self.generate_mcp_token)
+        token_row.addWidget(self.mcp_generate_token)
+        self.mcp_copy_token = QPushButton(translate("Copiar token"))
+        self.mcp_copy_token.clicked.connect(self.copy_mcp_token)
+        token_row.addWidget(self.mcp_copy_token)
+        mcp_form.addRow(translate("Token compartilhado"), token_row)
+        mcp_layout.addLayout(mcp_form)
+        self.mcp_address = QLabel()
+        self.mcp_address.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.mcp_address.setWordWrap(True)
+        mcp_layout.addWidget(QLabel(translate("Endereço MCP para o agente")))
+        mcp_layout.addWidget(self.mcp_address)
+        self.mcp_status = QLabel(translate("Servidor MCP ativo." if mcp_running
+                                           else "Servidor MCP parado."))
+        mcp_layout.addWidget(self.mcp_status)
+        self.mcp_port.valueChanged.connect(self.update_mcp_address)
+        self.mcp_bind_host.textChanged.connect(self.update_mcp_address)
+        self.update_mcp_address()
+        mcp_warning = QLabel(translate(
+            "Use apenas o endereço da interface VPN. O RadioStudio não configura firewall ou roteador. O token é compartilhado por todos os agentes configurados e o tráfego MCP usa HTTP; a VPN deve criptografar a conexão."))
+        mcp_warning.setWordWrap(True)
+        mcp_layout.addWidget(mcp_warning)
+        groups_box = QGroupBox(translate("Ferramentas permitidas"))
+        groups_layout = QVBoxLayout(groups_box)
+        enabled_groups = mcp_config.get("groups", list(MCP_GROUPS))
+        if not isinstance(enabled_groups, (list, tuple, set)):
+            enabled_groups = list(MCP_GROUPS)
+        self.mcp_group_checks = {}
+        for group in MCP_GROUPS:
+            check = QCheckBox(translate(MCP_GROUP_LABELS[group]))
+            check.setChecked(group in enabled_groups)
+            self.mcp_group_checks[group] = check
+            groups_layout.addWidget(check)
+        mcp_layout.addWidget(groups_box)
+        self.mcp_enabled.toggled.connect(self.update_mcp_controls)
+        self.update_mcp_controls()
+        mcp_layout.addStretch()
+        tabs.addTab(mcp_page, translate("MCP"))
 
         backup_page = QWidget()
         backup_layout = QVBoxLayout(backup_page)
@@ -764,6 +840,44 @@ class SettingsDialog(QDialog):
             "token_changed": self._api_token_changed,
         }
 
+    def mcp_settings(self) -> dict:
+        return {
+            "enabled": self.mcp_enabled.isChecked(),
+            "bind_host": self.mcp_bind_host.text().strip(),
+            "port": self.mcp_port.value(),
+            "groups": [group for group, check in self.mcp_group_checks.items()
+                       if check.isChecked()],
+        }
+
+    def mcp_credentials(self) -> dict:
+        return {"token": self.mcp_token.text(), "token_changed": self._mcp_token_changed}
+
+    def update_mcp_address(self, *_args) -> None:
+        host = self.mcp_bind_host.text().strip() or "127.0.0.1"
+        self.mcp_address.setText(translate("http://{host}:{port}/mcp").format(
+            host=host, port=self.mcp_port.value()))
+
+    def generate_mcp_token(self) -> None:
+        self.mcp_token.setText(generate_mcp_token())
+        self._mcp_token_changed = True
+        self.update_mcp_controls()
+
+    def copy_mcp_token(self) -> None:
+        token = self.mcp_token.text()
+        app = QApplication.instance()
+        if token and app is not None:
+            app.clipboard().setText(token)
+
+    def update_mcp_controls(self, *_args) -> None:
+        if self.mcp_enabled.isChecked() and not self.mcp_token.text():
+            self.generate_mcp_token()
+        self.mcp_bind_host.setEnabled(self.mcp_enabled.isChecked())
+        self.mcp_port.setEnabled(self.mcp_enabled.isChecked())
+        self.mcp_generate_token.setEnabled(True)
+        self.mcp_copy_token.setEnabled(bool(self.mcp_token.text()))
+        for check in self.mcp_group_checks.values():
+            check.setEnabled(self.mcp_enabled.isChecked())
+
     def update_control_api_controls(self, *_args) -> None:
         basic_auth = self.control_api_auth_mode.currentData() == "basic"
         if (not basic_auth and self.control_api_enabled.isChecked()
@@ -922,6 +1036,18 @@ class SettingsDialog(QDialog):
             show_warning(self, translate("API REST"), translate(
                 "Origem CORS inválida. Use somente protocolo, host e porta."))
             return
+        if self.mcp_enabled.isChecked():
+            try:
+                validate_bind_host(self.mcp_bind_host.text())
+            except ValueError as exc:
+                show_warning(self, translate("Servidor MCP"), translate(str(exc)))
+                return
+            if not any(check.isChecked() for check in self.mcp_group_checks.values()):
+                show_warning(self, translate("Servidor MCP"), translate(
+                    "Habilite ao menos um grupo de ferramentas MCP."))
+                return
+            if len(self.mcp_token.text()) < 32:
+                self.generate_mcp_token()
         if self.control_api_enabled.isChecked():
             if self.control_api_auth_mode.currentData() == "basic":
                 username = self.control_api_username.text().strip()

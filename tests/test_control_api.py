@@ -384,6 +384,22 @@ class ControlAPIApplicationBridgeTests(unittest.TestCase):
         self.assertEqual(request.error.status, 503)
         self.assertEqual(seen, [])
 
+    def test_replacing_one_shared_listener_invalidates_pending_requests(self):
+        seen = []
+        bridge = APICommandBridge(lambda operation, payload: seen.append((operation, payload))
+                                  or {"ok": True})
+        bridge.set_active(True)
+        request = _DispatchRequest("mcp:control_playback", {"action": "next"},
+                                   generation=bridge._generation)
+        bridge.requested.emit(request)
+        bridge.invalidate_pending()
+        self.app.processEvents()
+        self.assertTrue(request.done.is_set())
+        self.assertIsInstance(request.error, APIError)
+        self.assertEqual(request.error.status, 503)
+        self.assertEqual(seen, [])
+        self.assertTrue(bridge._active)
+
     def test_main_window_configuration_starts_separately_authenticated_api(self):
         fake = SimpleNamespace(
             control_api=ControlAPIServer(lambda operation, _payload: {"operation": operation}),

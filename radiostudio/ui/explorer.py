@@ -29,6 +29,8 @@ class ExplorerMixin:
 
     @guarded
     def open_explorer_folder(self, path, persist=False):
+        if path is None or not str(path).strip():
+            return
         folder = Path(path).expanduser()
         if not folder.is_dir():
             show_warning(self, translate("Pasta"), translate(f"Pasta não encontrada: {path}"))

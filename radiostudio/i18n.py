@@ -27,6 +27,7 @@ _SYSTEM_LOCALE_MAP = {
     "ja": "ja_JP", "zh_TW": "zh_TW", "zh_HK": "zh_TW", "zh_MO": "zh_TW",
     "zh": "zh_CN",
 }
+_TEMPLATE_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _locale = "pt_BR"
 _preference = "system"
 
@@ -86,7 +87,7 @@ def _load_catalog(locale: str) -> dict[str, str]:
                    for source, target in data.items()):
             raise ValueError("O catálogo contém chaves ou traduções inválidas")
         return data
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
         logging.getLogger("radiostudio").exception(
             "Não foi possível carregar o catálogo de idioma %s", locale)
         return {}
@@ -118,6 +119,19 @@ def _template_patterns(locale: str) -> tuple[tuple[re.Pattern[str], str, tuple[s
     return tuple(patterns)
 
 
+def _substitute_template_values(template: str, match: re.Match[str],
+                                names: tuple[str, ...]) -> str:
+    """Substitute translated placeholders in one pass, preserving inserted text."""
+    values = {
+        name: match.groupdict().get(f"slot{index}", "")
+        for index, name in enumerate(names)
+    }
+    return _TEMPLATE_PLACEHOLDER.sub(
+        lambda placeholder: values.get(placeholder.group(1), placeholder.group(0)),
+        template,
+    )
+
+
 def translate(text: Any, locale: str | None = None) -> Any:
     """Look up one interface string in the selected locale catalog."""
     if not isinstance(text, str) or not text:
@@ -132,10 +146,7 @@ def translate(text: Any, locale: str | None = None) -> Any:
     for pattern, template, names in _template_patterns(target_locale):
         match = pattern.fullmatch(text)
         if match:
-            for index, name in enumerate(names):
-                template = template.replace(
-                    "{" + name + "}", match.groupdict().get(f"slot{index}", ""))
-            return template
+            return _substitute_template_values(template, match, names)
     return text
 
 
@@ -166,7 +177,7 @@ def read_language_preference(
             value = normalize_language(state.get("language_preference"))
             if value is not None:
                 return value, True
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (OSError, json.JSONDecodeError, TypeError, RecursionError):
         pass
     for path in (preference_file, installer_file):
         try:

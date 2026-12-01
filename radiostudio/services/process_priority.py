@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 from ctypes import wintypes
@@ -35,18 +36,55 @@ def _apply_with_linux(priority: str) -> tuple[bool, str]:
     # subsequently created threads inherit their creator's scheduling policy.
     from pathlib import Path
 
-    thread_ids = [int(entry.name) for entry in Path("/proc/self/task").iterdir()]
-    for thread_id in thread_ids:
+    snapshots = []
+    for entry in Path("/proc/self/task").iterdir():
+        thread_id = int(entry.name)
         try:
-            if priority == "realtime":
-                os.sched_setscheduler(thread_id, os.SCHED_RR, os.sched_param(1))
-            else:
-                if os.sched_getscheduler(thread_id) in (os.SCHED_FIFO, os.SCHED_RR):
-                    os.sched_setscheduler(thread_id, os.SCHED_OTHER, os.sched_param(0))
-                os.setpriority(os.PRIO_PROCESS, thread_id, _NICE_VALUES[priority])
+            snapshots.append((thread_id, os.sched_getscheduler(thread_id),
+                              os.sched_getparam(thread_id),
+                              os.getpriority(os.PRIO_PROCESS, thread_id)))
         except ProcessLookupError:
-            # A worker may finish between enumerating and updating it.
+            # A worker may finish while its scheduling state is read.
             continue
+
+    touched = set()
+    try:
+        for thread_id, scheduler, _parameter, _nice in snapshots:
+            try:
+                if priority == "realtime":
+                    os.sched_setscheduler(thread_id, os.SCHED_RR, os.sched_param(1))
+                    touched.add(thread_id)
+                else:
+                    if scheduler in (os.SCHED_FIFO, os.SCHED_RR):
+                        os.sched_setscheduler(thread_id, os.SCHED_OTHER, os.sched_param(0))
+                        touched.add(thread_id)
+                    os.setpriority(os.PRIO_PROCESS, thread_id, _NICE_VALUES[priority])
+                    touched.add(thread_id)
+            except ProcessLookupError:
+                # A worker may finish between enumeration and update.
+                continue
+    except Exception:
+        # Do not leave only a subset of Qt/audio workers at a new priority if
+        # the OS refuses a later thread. Restore the captured policy and nice
+        # value on every thread before returning the failure to the UI.
+        for thread_id, scheduler, parameter, nice in reversed(snapshots):
+            if thread_id not in touched:
+                continue
+            try:
+                os.sched_setscheduler(thread_id, scheduler, parameter)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                logging.getLogger("radiostudio").exception(
+                    "Não foi possível reverter a política da thread %s", thread_id)
+            try:
+                os.setpriority(os.PRIO_PROCESS, thread_id, nice)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                logging.getLogger("radiostudio").exception(
+                    "Não foi possível reverter o valor nice da thread %s", thread_id)
+        raise
     return True, ""
 
 

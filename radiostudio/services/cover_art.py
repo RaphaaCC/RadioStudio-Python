@@ -77,9 +77,12 @@ def _artwork_from_bytes(data: bytes, supplied_mime="") -> CoverArtwork | None:
         image_format = bytes(reader.format()).decode("ascii", "ignore").lower()
         if image.isNull():
             return None
-        cover_mime = str(supplied_mime or "").lower()
-        mime_type = cover_mime if cover_mime in _MIME_BY_FORMAT.values() else None
-        mime_type = mime_type or _MIME_BY_FORMAT.get(image_format)
+        cover_mime = str(supplied_mime or "").split(";", 1)[0].strip().lower()
+        # Embedded MIME tags can be stale or simply wrong. Prefer the format
+        # that the image decoder actually parsed so the stream response and
+        # clients render the decoded bytes consistently.
+        mime_type = (_MIME_BY_FORMAT.get(image_format)
+                     or (cover_mime if cover_mime in _MIME_BY_FORMAT.values() else None))
         if not mime_type:
             return None
         return CoverArtwork(data, mime_type, image)
@@ -120,6 +123,7 @@ class CoverArtLoader(QObject):
         # Retain QRunnables until their queued completion slot has run. This
         # keeps their signal objects alive even when image decoding is fast.
         self._jobs: dict[tuple, _CoverTask] = {}
+        self._latest_by_path: dict[str, tuple] = {}
 
     @staticmethod
     def _key(path: str) -> tuple[str, int, int]:
@@ -137,10 +141,13 @@ class CoverArtLoader(QObject):
         base_key = self._key(path)
         digest = hashlib.blake2s(bytes(cover_data), digest_size=8).hexdigest() if cover_data is not None else ""
         key = (*base_key, digest)
+        self._latest_by_path[key[0]] = key
         if key in self._cache:
             artwork = self._cache.pop(key)
             self._cache[key] = artwork
             self.artwork_ready.emit(key[0], artwork)
+            if not any(pending[0] == key[0] for pending in self._pending):
+                self._latest_by_path.pop(key[0], None)
             return
         if key in self._pending:
             return
@@ -164,4 +171,7 @@ class CoverArtLoader(QObject):
                     self._cache_bytes -= len(old_artwork.data) + old_artwork.image.sizeInBytes()
             self._cache[key] = artwork
             self._cache_bytes += image_bytes
-        self.artwork_ready.emit(key[0], artwork)
+        if self._latest_by_path.get(key[0]) == key:
+            self.artwork_ready.emit(key[0], artwork)
+        if not any(pending[0] == key[0] for pending in self._pending):
+            self._latest_by_path.pop(key[0], None)

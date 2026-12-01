@@ -530,6 +530,11 @@ class AutoDJPanel(QWidget):
         library_id = item.data(Qt.UserRole)
         self.library.update_library(library_id, enabled=item.checkState() == Qt.Checked)
         self.refresh_programs(); self.main_window.save_state()
+        library_panel = getattr(self.main_window, "library_panel", None)
+        if library_panel is not None:
+            library_panel.refresh_libraries()
+            library_panel.refresh_organization()
+            library_panel.refresh_catalog()
         self.main_window.autodj_last_signature = None
         self.main_window.fill_autodj_queue(bypass_throttle=True)
 
@@ -563,7 +568,9 @@ class AutoDJPanel(QWidget):
             self._start_scan(library_id)
 
     def _start_scan(self, library_id):
-        if library_id in self.scanning_libraries:
+        library_panel = getattr(self.main_window, "library_panel", None)
+        if (library_id in self.scanning_libraries
+                or library_id in getattr(library_panel, "_scanning", set())):
             return
         worker = _ScanWorker(self.library, library_id)
         self.workers.add(worker)
@@ -594,6 +601,11 @@ class AutoDJPanel(QWidget):
                 "Pasta examinada na Biblioteca: {added} faixa(s) atualizada(s), {errors} erro(s)."
             ).format(added=added, errors=errors))
         self.refresh_libraries(); self.main_window.save_state()
+        library_panel = getattr(self.main_window, "library_panel", None)
+        if library_panel is not None:
+            library_panel.refresh_libraries()
+            library_panel.refresh_organization()
+            library_panel.refresh_catalog()
         self.main_window.autodj_last_signature = None
         self.main_window.fill_autodj_queue(bypass_throttle=True)
 
@@ -601,6 +613,13 @@ class AutoDJPanel(QWidget):
     def remove_selected(self):
         ids = self.selected_library_ids()
         if not ids:
+            return
+        scanning = set(self.scanning_libraries)
+        library_panel = getattr(self.main_window, "library_panel", None)
+        scanning.update(getattr(library_panel, "_scanning", set()))
+        if ids & scanning:
+            show_warning(self, translate("Remover pastas da Biblioteca"), translate(
+                "Aguarde a indexação terminar antes de remover esta pasta."))
             return
         answer = ask_question(
             self, translate("Remover pastas da Biblioteca"),
@@ -613,7 +632,14 @@ class AutoDJPanel(QWidget):
         # enabled libraries”; pruning the last selected ID would silently
         # widen a scheduled block to the entire music library. The editor shows
         # missing IDs and lets the user remove or replace them explicitly.
-        self.refresh_libraries(); self.main_window.save_state()
+        self.refresh_libraries()
+        self.refresh_programs()
+        library_panel = getattr(self.main_window, "library_panel", None)
+        if library_panel is not None:
+            library_panel.refresh_libraries()
+            library_panel.refresh_organization()
+            library_panel.refresh_catalog()
+        self.main_window.save_state()
         self.main_window.autodj_last_signature = None
         self.main_window.fill_autodj_queue(bypass_throttle=True)
 

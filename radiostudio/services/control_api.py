@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import re
 import secrets
 import socket
@@ -28,6 +29,7 @@ API_BASIC_ACCOUNT = "basic-auth"
 API_DEFAULT_PORT = 8091
 API_MAX_BODY_BYTES = 1_000_000
 API_DISPATCH_TIMEOUT_SECONDS = 5.0
+API_CLIENT_SOCKET_TIMEOUT_SECONDS = 15.0
 
 
 class _ControlHTTPServer(ThreadingHTTPServer):
@@ -39,6 +41,11 @@ class _ControlHTTPServer(ThreadingHTTPServer):
         self._request_slots = threading.BoundedSemaphore(self.MAX_CONCURRENT_CLIENTS)
         super().__init__(server_address, request_handler_class)
 
+    def get_request(self):
+        request, client_address = super().get_request()
+        request.settimeout(API_CLIENT_SOCKET_TIMEOUT_SECONDS)
+        return request, client_address
+
     def process_request(self, request, client_address):
         # Authentication does not prevent unauthenticated peers from opening
         # sockets. Bound handler threads so LAN connection floods cannot grow
@@ -49,7 +56,10 @@ class _ControlHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._request_slots.release()
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._request_slots.release()
             raise
 
     def process_request_thread(self, request, client_address):
@@ -149,14 +159,46 @@ def parse_allowed_origins(value) -> tuple[str, ...]:
 def validate_port(value, *, allow_zero: bool = False) -> int:
     if isinstance(value, bool):
         raise ValueError("Port must be an integer.")
-    try:
-        port = int(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("Port must be an integer.") from exc
+    if isinstance(value, int):
+        port = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        port = int(value.strip())
+    else:
+        raise ValueError("Port must be an integer.")
     minimum = 0 if allow_zero else 1
     if not minimum <= port <= 65535:
         raise ValueError("Port must be between 1 and 65535.")
     return port
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key.")
+        result[key] = value
+    return result
+
+
+def _parse_finite_json_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("JSON number is outside the finite range.")
+    return parsed
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"Invalid JSON number: {value}")
+
+
+def _finite_json(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(item) for item in value]
+    return value
 
 
 def get_api_token() -> str | None:
@@ -164,6 +206,8 @@ def get_api_token() -> str | None:
 
 
 def set_api_token(token: str) -> None:
+    if not isinstance(token, str) or len(token) < 32:
+        raise ValueError("Bearer token must contain at least 32 characters.")
     keyring.set_password(API_CREDENTIAL_SERVICE, API_TOKEN_ACCOUNT, token)
 
 
@@ -173,7 +217,7 @@ def get_api_basic_credentials() -> tuple[str, str] | None:
         return None
     try:
         value = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError, RecursionError):
         return None
     if not isinstance(value, dict):
         return None
@@ -244,6 +288,11 @@ class APICommandBridge(QObject):
             if self._active != active:
                 self._active = active
                 self._generation += 1
+
+    def invalidate_pending(self) -> None:
+        """Cancel queued commands when one of several shared listeners is replaced."""
+        with self._state_lock:
+            self._generation += 1
 
     def dispatch(self, operation: str, payload: dict):
         with self._state_lock:
@@ -487,8 +536,8 @@ class ControlAPIServer:
             raise ValueError("Authentication mode must be basic or token.")
         if mode == "basic" and (not username or not password or ":" in username):
             raise ValueError("Basic authentication needs a username and password.")
-        if mode == "token" and not token:
-            raise ValueError("Bearer authentication needs a token.")
+        if mode == "token" and (not isinstance(token, str) or len(token) < 32):
+            raise ValueError("Bearer authentication needs a token with at least 32 characters.")
         origins = parse_allowed_origins(allowed_origins)
         if not host or host in {"localhost", "*"}:
             raise ValueError("The listener host must be an explicit local address.")
@@ -512,6 +561,8 @@ class ControlAPIServer:
                 return
 
             def _origin(self):
+                if len(self.headers.get_all("Origin", [])) > 1:
+                    return None, False
                 raw = self.headers.get("Origin", "").strip()
                 if not raw:
                     return "", True
@@ -535,8 +586,8 @@ class ControlAPIServer:
 
             def _send_json(self, status: int, payload: dict, *, extra_headers=(),
                            origin: str = ""):
-                body = json.dumps(payload, ensure_ascii=False,
-                                  separators=(",", ":")).encode("utf-8")
+                body = json.dumps(_finite_json(payload), ensure_ascii=False,
+                                  separators=(",", ":"), allow_nan=False).encode("utf-8")
                 self.send_response(int(status))
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -566,6 +617,8 @@ class ControlAPIServer:
                                 extra_headers=[*extra_headers, ("Connection", "close")])
 
             def _is_authorized(self) -> bool:
+                if len(self.headers.get_all("Authorization", [])) > 1:
+                    return False
                 authorization = self.headers.get("Authorization", "")
                 scheme, separator, credential = authorization.partition(" ")
                 if not separator:
@@ -601,20 +654,35 @@ class ControlAPIServer:
                 return True
 
             def _check_origin(self):
+                if len(self.headers.get_all("Host", [])) > 1:
+                    self._send_error(HTTPStatus.BAD_REQUEST, "duplicate_host",
+                                     "Duplicate Host headers are not allowed.")
+                    return None
                 origin, allowed = self._origin()
-                if origin and not allowed:
+                if origin is None or (origin and not allowed):
                     self._send_error(HTTPStatus.FORBIDDEN, "origin_not_allowed",
                                      "This browser origin is not allowed.")
                     return None
                 return origin
 
             def _read_json(self, origin: str):
+                if len(self.headers.get_all("Content-Type", [])) > 1:
+                    self._send_error(HTTPStatus.BAD_REQUEST, "duplicate_content_type",
+                                     "Duplicate Content-Type headers are not allowed.",
+                                     origin=origin)
+                    return None
                 content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
                 if content_type != "application/json":
                     self._send_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "json_required",
                                      "Content-Type must be application/json.", origin=origin)
                     return None
-                length_text = self.headers.get("Content-Length")
+                length_values = self.headers.get_all("Content-Length", [])
+                if self.headers.get("Transfer-Encoding") or len(length_values) > 1:
+                    self._send_error(HTTPStatus.BAD_REQUEST, "invalid_content_length",
+                                     "Conflicting request body length headers are not allowed.",
+                                     origin=origin)
+                    return None
+                length_text = length_values[0] if length_values else None
                 try:
                     length = int(length_text)
                 except (TypeError, ValueError):
@@ -630,8 +698,19 @@ class ControlAPIServer:
                                      "The request body is too large.", origin=origin)
                     return None
                 try:
-                    data = json.loads(self.rfile.read(length).decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        self._send_error(HTTPStatus.BAD_REQUEST, "incomplete_body",
+                                         "The request body ended before Content-Length.",
+                                         origin=origin)
+                        return None
+                    data = json.loads(
+                        body.decode("utf-8"),
+                        object_pairs_hook=_reject_duplicate_json_keys,
+                        parse_constant=_reject_json_constant,
+                        parse_float=_parse_finite_json_float,
+                    )
+                except (UnicodeDecodeError, ValueError, RecursionError):
                     self._send_error(HTTPStatus.BAD_REQUEST, "invalid_json",
                                      "The request body must be valid UTF-8 JSON.", origin=origin)
                     return None
@@ -682,8 +761,12 @@ class ControlAPIServer:
                                 origin=origin)
 
             def do_OPTIONS(self):
+                if len(self.headers.get_all("Host", [])) > 1:
+                    self._send_error(HTTPStatus.BAD_REQUEST, "duplicate_host",
+                                     "Duplicate Host headers are not allowed.")
+                    return
                 origin, allowed = self._origin()
-                if origin and not allowed:
+                if origin is None or (origin and not allowed):
                     self._send_error(HTTPStatus.FORBIDDEN, "origin_not_allowed",
                                      "This browser origin is not allowed.")
                     return

@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QTableWidget
 
 from radiostudio.ui.playlist import PlaylistMixin, _FolderScanWorker, m3u_entries
@@ -246,6 +247,79 @@ class PlaylistRegressionTests(unittest.TestCase):
             m3u_entries([" #EXTM3U ", " song one.mp3  ", "", "\t#EXTINF:10,x", "sub/song two.mp3\t"]),
             ["song one.mp3", "sub/song two.mp3"],
         )
+
+    def test_open_m3u_keeps_currently_playing_track_in_the_replacement_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            current = root / "current.mp3"
+            upcoming = root / "upcoming.mp3"
+            current.write_bytes(b"audio")
+            upcoming.write_bytes(b"audio")
+            playlist_path = root / "new.m3u8"
+            playlist_path.write_text(f"{upcoming}\n", encoding="utf-8")
+
+            class Harness(PlaylistMixin):
+                def __init__(self):
+                    self.tracks = [str(current), str(root / "old-next.mp3")]
+                    self.track_sources = ["autodj", "manual"]
+                    self.current_index = 0
+                    self.player = SimpleNamespace(
+                        playbackState=lambda: QMediaPlayer.PlayingState)
+                    self.refreshed = self.saved = self.cancelled = False
+
+                def cancel_pending_transition(self):
+                    self.cancelled = True
+
+                def refresh_playlist(self):
+                    self.refreshed = True
+
+                def save_state(self):
+                    self.saved = True
+
+            harness = Harness()
+            with patch("radiostudio.ui.playlist.QFileDialog.getOpenFileName",
+                       return_value=(str(playlist_path), "")):
+                harness.open_m3u()
+
+        self.assertEqual(harness.tracks, [str(current), str(upcoming)])
+        self.assertEqual(harness.track_sources, ["autodj", "manual"])
+        self.assertEqual(harness.current_index, 0)
+        self.assertTrue(harness.cancelled and harness.refreshed and harness.saved)
+
+    def test_open_m3u_tracks_current_row_when_it_is_already_in_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            current = root / "current.mp3"
+            upcoming = root / "upcoming.mp3"
+            current.write_bytes(b"audio")
+            upcoming.write_bytes(b"audio")
+            playlist_path = root / "new.m3u8"
+            playlist_path.write_text(f"{upcoming}\n{current}\n", encoding="utf-8")
+
+            class Harness(PlaylistMixin):
+                def __init__(self):
+                    self.tracks = [str(current)]
+                    self.track_sources = ["manual"]
+                    self.current_index = 0
+                    self.player = SimpleNamespace(
+                        playbackState=lambda: QMediaPlayer.PlayingState)
+
+                def cancel_pending_transition(self):
+                    pass
+
+                def refresh_playlist(self):
+                    pass
+
+                def save_state(self):
+                    pass
+
+            harness = Harness()
+            with patch("radiostudio.ui.playlist.QFileDialog.getOpenFileName",
+                       return_value=(str(playlist_path), "")):
+                harness.open_m3u()
+
+        self.assertEqual(harness.tracks, [str(upcoming), str(current)])
+        self.assertEqual(harness.current_index, 1)
 
     def test_folder_scan_worker_collects_audio_in_deterministic_order(self):
         with tempfile.TemporaryDirectory() as folder:

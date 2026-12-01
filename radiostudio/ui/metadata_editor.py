@@ -260,7 +260,10 @@ class MetadataEditorDialog(QDialog):
         cover_data = None
         cover_mime = ""
         if self._cover_path:
-            cover_data = Path(self._cover_path).read_bytes()
+            with Path(self._cover_path).open("rb") as source:
+                cover_data = source.read(8 * 1024 * 1024 + 1)
+            if len(cover_data) > 8 * 1024 * 1024:
+                raise ValueError("A capa excede o limite de 8 MB.")
             cover_mime = mimetypes.guess_type(self._cover_path)[0] or ""
         return {"fields": fields, "clear_fields": clear_fields,
                 "custom_tags": custom_tags, "cover_data": cover_data,
@@ -275,7 +278,7 @@ class MetadataEditorDialog(QDialog):
             return
         try:
             values = self.values()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             show_warning(self, translate("Editor de metadados"), str(exc))
             return
         if (not values["fields"] and not values["clear_fields"]

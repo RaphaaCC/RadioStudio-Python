@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -44,6 +45,8 @@ _STANDARD_TAGS = {
     "year", "track", "composer", "comment", "comments", "description", "lyrics",
     "unsyncedlyrics", "lyrics-eng",
 }
+_MAX_EMBEDDED_TAG_OUTPUT_BYTES = 1 * 1024 * 1024
+_EMBEDDED_TAG_READ_TIMEOUT_SECONDS = 30
 
 
 class EmbeddedMetadataError(ValueError):
@@ -57,18 +60,47 @@ def read_embedded_tags(path):
         return {}
     command = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
                "-nostdin", "-i", str(source), "-map_metadata", "0", "-f", "ffmetadata", "-"]
+    process = None
     try:
-        completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   check=False, timeout=30,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.TimeoutExpired):
+        with tempfile.TemporaryFile() as output:
+            process = subprocess.Popen(
+                command, stdout=output, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            deadline = time.monotonic() + _EMBEDDED_TAG_READ_TIMEOUT_SECONDS
+            output_too_large = False
+            while process.poll() is None:
+                output.seek(0, os.SEEK_END)
+                if output.tell() > _MAX_EMBEDDED_TAG_OUTPUT_BYTES:
+                    output_too_large = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.025)
+            if process.poll() is None:
+                process.kill()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    return {}
+            if output_too_large or process.returncode != 0:
+                return {}
+            output.seek(0)
+            raw_tags = output.read(_MAX_EMBEDDED_TAG_OUTPUT_BYTES + 1)
+            if len(raw_tags) > _MAX_EMBEDDED_TAG_OUTPUT_BYTES:
+                return {}
+    except OSError:
         return {}
-    if completed.returncode != 0:
-        return {}
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     values = {}
     continuation = "\u0000"
     try:
-        raw_tags = completed.stdout.decode("utf-8", "replace")
+        raw_tags = raw_tags.decode("utf-8", "replace")
         raw_tags = raw_tags.replace("\\\r\n", continuation).replace("\\\n", continuation)
         lines = raw_tags.splitlines()
     except Exception:
@@ -107,6 +139,14 @@ def write_embedded_metadata(path, fields, custom_tags=None, *, cover_data=None,
                             cover_mime="", clear_cover=False):
     """Apply a lossless tag update, preserving the original on every failure."""
     source = Path(path)
+    # The final atomic replace must target the file behind a symlink. Replacing
+    # the link path itself would silently turn the user's symlink into a new
+    # regular file and leave the original audio untouched.
+    try:
+        if source.is_symlink():
+            source = source.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise EmbeddedMetadataError("O link para o arquivo da faixa não pode ser resolvido.") from exc
     suffix = source.suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
         raise EmbeddedMetadataError(

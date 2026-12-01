@@ -96,6 +96,13 @@ class MusicLibraryFeatureTests(unittest.TestCase):
         self.assertEqual(self.library.metadata_for_track(str(self.alpha)).title, "Alpha")
         self.assertEqual([row["title"] for row in self.library.catalog_tracks()], ["Alpha", "Beta"])
 
+    def test_enabled_catalog_path_check_rejects_disabled_libraries(self):
+        path = str(self.alpha.resolve())
+
+        self.assertTrue(self.library.is_enabled_track_path(path))
+        self.library.update_library(self.library_id, enabled=False)
+        self.assertFalse(self.library.is_enabled_track_path(path))
+
     def test_overlapping_rotation_sources_use_max_weight_and_deduplicate_paths(self):
         low = self.library.save_rotation_group("Low", 2)
         high = self.library.save_rotation_group("High", 5)
@@ -284,6 +291,39 @@ class MusicLibraryFeatureTests(unittest.TestCase):
             self.assertTrue(self.library.complete_pending_file_tag_write(str(self.alpha)))
         self.assertEqual(write.call_args.args[1], {"title": "Queued title", "genre": "Pop"})
         self.assertEqual(write.call_args.args[2], {"BPM": "120", "STATION_CODE": "RS-1"})
+
+    def test_undo_latest_active_file_edit_preserves_earlier_pending_write(self):
+        self.library.save_metadata(
+            str(self.alpha), {"title": "First title"},
+            custom_tags={"BPM": "120"}, target="file", active=True)
+        self.library.save_metadata(
+            str(self.alpha), {"title": "Second title", "genre": "Pop"},
+            custom_tags={"BPM": "128", "STATION_CODE": "RS-1"},
+            target="file", active=True)
+
+        self.assertTrue(self.library.undo_metadata(str(self.alpha), active=True))
+        pending = self.library.pending_file_tag_writes()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(json.loads(pending[0]["fields_json"]), {"title": "First title"})
+        self.assertEqual(json.loads(pending[0]["custom_tags_json"]), {"BPM": "120"})
+        self.assertEqual(self.library.metadata_for_track(str(self.alpha)).title, "First title")
+
+        self.assertTrue(self.library.undo_metadata(str(self.alpha), active=True))
+        self.assertEqual(self.library.pending_file_tag_writes(), [])
+        self.assertEqual(self.library.metadata_for_track(str(self.alpha)).title, "Alpha")
+
+    def test_undo_latest_file_edit_after_pending_write_completed_restores_prior_value(self):
+        self.library.save_metadata(
+            str(self.alpha), {"title": "First title"}, target="file", active=True)
+        self.library.save_metadata(
+            str(self.alpha), {"title": "Second title"}, target="file", active=True)
+        with patch("radiostudio.services.embedded_metadata.write_embedded_metadata") as write:
+            self.assertTrue(self.library.complete_pending_file_tag_write(str(self.alpha)))
+            self.assertTrue(self.library.undo_metadata(str(self.alpha), active=False))
+
+        restore = write.call_args
+        self.assertEqual(restore.args[1], {"title": "First title"})
+        self.assertEqual(self.library.metadata_for_track(str(self.alpha)).title, "First title")
 
     def test_unsupported_active_file_is_rejected_instead_of_queuing_a_write(self):
         unsupported = self.root / "unsupported.ogg"

@@ -52,8 +52,14 @@ def normalize_event(raw: Any) -> dict[str, Any] | None:
         return None
     weekdays: list[int] = []
     if raw_recurrence is None:
+        legacy_day_value = raw.get("day", 0)
+        if (isinstance(legacy_day_value, bool)
+                or not isinstance(legacy_day_value, (int, str))
+                or isinstance(legacy_day_value, str)
+                and not legacy_day_value.isdigit()):
+            return None
         try:
-            legacy_day = int(raw.get("day", 0))
+            legacy_day = int(legacy_day_value)
         except (TypeError, ValueError, OverflowError):
             return None
         if not 0 <= legacy_day <= 7:
@@ -64,6 +70,10 @@ def normalize_event(raw: Any) -> dict[str, Any] | None:
         if not isinstance(raw_weekdays, list):
             return None
         for value in raw_weekdays:
+            if (isinstance(value, bool)
+                    or not isinstance(value, (int, str))
+                    or isinstance(value, str) and not value.isdigit()):
+                continue
             try:
                 day = int(value)
             except (TypeError, ValueError, OverflowError):
@@ -90,6 +100,10 @@ def normalize_event(raw: Any) -> dict[str, Any] | None:
             return None
         target = target.strip()
     elif action == "play_cart":
+        if (isinstance(target, bool)
+                or not isinstance(target, (int, str))
+                or isinstance(target, str) and not target.isdigit()):
+            return None
         try:
             target = int(target)
         except (TypeError, ValueError, OverflowError):

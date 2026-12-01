@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -65,10 +66,32 @@ def _timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
 
 
+def _strict_json_loads(text: str):
+    def object_from_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("O JSON contém uma chave duplicada.")
+            result[key] = value
+        return result
+
+    def parse_float(value):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("O JSON contém um número fora do intervalo finito.")
+        return parsed
+
+    def reject_constant(value):
+        raise ValueError(f"O JSON contém uma constante numérica inválida: {value}.")
+
+    return json.loads(text, object_pairs_hook=object_from_pairs,
+                      parse_float=parse_float, parse_constant=reject_constant)
+
+
 def _state_object(data: bytes) -> dict:
     try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = _strict_json_loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise BackupError(f"O arquivo de configurações não contém JSON válido: {exc}") from exc
     if not isinstance(value, dict):
         raise BackupError("O arquivo de configurações precisa conter um objeto JSON.")
@@ -158,8 +181,8 @@ def _validated_backup(backup_file: Path):
         manifest_bytes, _, _ = _read_member(
             zf, by_name["manifest.json"], _MAX_MANIFEST_BYTES)
         try:
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            manifest = _strict_json_loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise BackupError("O manifesto do backup está inválido.") from exc
         if not isinstance(manifest, dict) or manifest.get("format_version") != 1:
             raise BackupError("A versão do formato de backup não é compatível.")
@@ -323,6 +346,19 @@ def _remove_database_sidecars(database_file: Path) -> None:
         Path(str(database_file) + suffix).unlink(missing_ok=True)
 
 
+def _discard_staged_database(database_file: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        try:
+            Path(str(database_file) + suffix).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Não foi possível remover o staging %s%s",
+                           database_file, suffix)
+    try:
+        Path(database_file).unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Não foi possível remover o staging %s", database_file)
+
+
 def restore_preserved_profile(recovery_directory: Path, state_file: Path,
                               database_file: Path) -> None:
     recovery_directory = Path(recovery_directory)
@@ -330,40 +366,128 @@ def restore_preserved_profile(recovery_directory: Path, state_file: Path,
     database_file = Path(database_file)
     try:
         present = json.loads((recovery_directory / "profile.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, RecursionError) as exc:
         raise BackupError(f"O registro de recuperação não pode ser lido: {exc}") from exc
+    if not isinstance(present, dict):
+        raise BackupError("O registro de recuperação precisa conter um objeto JSON.")
+    if not {"state", "database", "database_raw", "sidecars"}.issubset(present):
+        raise BackupError("O registro de recuperação está incompleto.")
+    for key in ("state", "database", "database_raw"):
+        if not isinstance(present[key], bool):
+            raise BackupError("O registro de recuperação contém um estado inválido.")
+    if present.get("database_raw") and not present.get("database"):
+        raise BackupError("O registro de recuperação marca um banco bruto que não está presente.")
+    sidecars = present.get("sidecars", [])
+    if (not isinstance(sidecars, list)
+            or any(not isinstance(suffix, str) or suffix not in ("-wal", "-shm")
+                   for suffix in sidecars)
+            or len(sidecars) != len(set(sidecars))):
+        raise BackupError("O registro de recuperação contém arquivos auxiliares inválidos.")
 
     state_source = recovery_directory / "state.json"
-    if present.get("state") and state_source.is_file():
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        stage = state_file.with_name(state_file.name + ".restore.tmp")
-        shutil.copy2(state_source, stage)
-        os.replace(stage, state_file)
-    elif not present.get("state"):
-        state_file.unlink(missing_ok=True)
-
+    if present.get("state") and not state_source.is_file():
+        raise BackupError("A cópia das configurações não está presente na pasta de recuperação.")
+    database_source = None
     if present.get("database"):
+        database_name = ("music_library.raw.sqlite3" if present.get("database_raw")
+                         else "music_library.sqlite3")
+        database_source = recovery_directory / database_name
+        if not database_source.is_file():
+            raise BackupError("A cópia da Biblioteca não está presente na pasta de recuperação.")
         if present.get("database_raw"):
-            source = recovery_directory / "music_library.raw.sqlite3"
+            missing_sidecars = [suffix for suffix in sidecars
+                                if not (recovery_directory / f"music_library.raw.sqlite3{suffix}").is_file()]
+            if missing_sidecars:
+                raise BackupError("Faltam arquivos auxiliares da Biblioteca na pasta de recuperação.")
+        elif sidecars:
+            raise BackupError("O registro contém arquivos auxiliares para um banco não bruto.")
+    state_stage = None
+    database_stage = None
+    sidecar_stages = {}
+    try:
+        # Finish every potentially failing copy before replacing or deleting
+        # any current profile file. In particular, raw SQLite recovery needs
+        # its WAL/SHM copied too; copying those after deleting the live copies
+        # could otherwise leave a half-restored database on a disk error.
+        if present["state"]:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_stage = state_file.with_name(
+                f".{state_file.name}.restore-{uuid.uuid4().hex}.tmp")
+            shutil.copy2(state_source, state_stage)
+        if present["database"]:
             database_file.parent.mkdir(parents=True, exist_ok=True)
-            _remove_database_sidecars(database_file)
-            stage = database_file.with_name(database_file.name + ".restore.tmp")
-            shutil.copy2(source, stage)
-            os.replace(stage, database_file)
-            for suffix in present.get("sidecars", []):
+            database_stage = database_file.with_name(
+                f".{database_file.name}.restore-{uuid.uuid4().hex}.tmp")
+            shutil.copy2(database_source, database_stage)
+            for suffix in sidecars:
                 side_source = recovery_directory / f"music_library.raw.sqlite3{suffix}"
-                if side_source.is_file():
-                    shutil.copy2(side_source, Path(str(database_file) + suffix))
+                staged_sidecar = Path(str(database_file) +
+                                      f"{suffix}.restore-{uuid.uuid4().hex}.tmp")
+                shutil.copy2(side_source, staged_sidecar)
+                sidecar_stages[suffix] = staged_sidecar
+
+        targets = list(dict.fromkeys((
+            state_file, database_file,
+            Path(str(database_file) + "-wal"),
+            Path(str(database_file) + "-shm"),
+        )))
+        previous_files = {}
+        installed_files = set()
+        try:
+            # Move existing files aside first. Same-directory renames are
+            # cheap and let us put the original profile back if any staged
+            # replacement fails after the first successful rename.
+            for target in targets:
+                if not target.exists() and not target.is_symlink():
+                    continue
+                backup = target.with_name(
+                    f".{target.name}.before-restore-{uuid.uuid4().hex}.tmp")
+                os.replace(target, backup)
+                previous_files[target] = backup
+
+            if present["database"]:
+                os.replace(database_stage, database_file)
+                database_stage = None
+                installed_files.add(database_file)
+                for suffix, staged_sidecar in sidecar_stages.items():
+                    destination = Path(str(database_file) + suffix)
+                    os.replace(staged_sidecar, destination)
+                    installed_files.add(destination)
+                sidecar_stages.clear()
+
+            if present["state"]:
+                os.replace(state_stage, state_file)
+                state_stage = None
+                installed_files.add(state_file)
+        except Exception as exc:
+            rollback_errors = []
+            for target in reversed(targets):
+                if target in installed_files:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError as rollback_error:
+                        rollback_errors.append(f"{target.name}: {rollback_error}")
+            for target, backup in previous_files.items():
+                try:
+                    os.replace(backup, target)
+                except OSError as rollback_error:
+                    rollback_errors.append(f"{target.name}: {rollback_error} (cópia em {backup})")
+            if rollback_errors:
+                raise BackupError(
+                    f"A restauração falhou ({exc}) e não foi possível reverter todos os arquivos: "
+                    + "; ".join(rollback_errors)) from exc
+            raise
         else:
-            source = recovery_directory / "music_library.sqlite3"
-            database_file.parent.mkdir(parents=True, exist_ok=True)
-            _remove_database_sidecars(database_file)
-            stage = database_file.with_name(database_file.name + ".restore.tmp")
-            shutil.copy2(source, stage)
-            os.replace(stage, database_file)
-    elif not present.get("database"):
-        _remove_database_sidecars(database_file)
-        database_file.unlink(missing_ok=True)
+            for backup in previous_files.values():
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Não foi possível remover o arquivo temporário de recuperação %s",
+                                   backup)
+    finally:
+        for staged in (state_stage, database_stage, *sidecar_stages.values()):
+            if staged is not None:
+                staged.unlink(missing_ok=True)
 
 
 def import_backup(backup_file: Path, state_file: Path, database_file: Path,
@@ -523,7 +647,7 @@ def repair_database(database_file: Path, backup_directory: Path,
             try:
                 recovered_rows, row_errors = _salvage_database(database_file, staging)
             except (BackupError, OSError) as exc:
-                staging.unlink(missing_ok=True)
+                _discard_staged_database(staging)
                 raise BackupError(f"Não foi possível recuperar os dados legíveis: {exc}") from exc
         else:
             recovered_rows, row_errors = 0, []
@@ -542,13 +666,22 @@ def repair_database(database_file: Path, backup_directory: Path,
                        "A cópia danificada foi preservada para análise.")
         return RepairResult(True, message, recovery_directory)
     except Exception as exc:
-        staging.unlink(missing_ok=True)
+        _discard_staged_database(staging)
+        rollback_error = None
         try:
             restore_preserved_profile(recovery_directory,
                                       state_file, database_file)
-        except Exception:
+        except Exception as restore_exc:
+            rollback_error = restore_exc
             logger.exception("Não foi possível restaurar o banco original após falha de reparação")
         if isinstance(exc, BackupError):
-            raise
-        raise BackupError(f"Não foi possível reparar o banco; os arquivos originais foram preservados: {exc}") from exc
+            detail = str(exc)
+        else:
+            detail = f"Não foi possível reparar o banco: {exc}"
+        if rollback_error is not None:
+            detail += (f" A restauração automática também falhou ({rollback_error}); "
+                       f"a cópia original permanece em {recovery_directory}.")
+        else:
+            detail += f" O perfil anterior foi restaurado; a cópia de recuperação está em {recovery_directory}."
+        raise BackupError(detail) from exc
 

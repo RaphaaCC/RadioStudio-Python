@@ -577,6 +577,17 @@ class LibraryPanel(QWidget):
                 self.main_window.tracks[self.main_window.current_index])
             self.main_window.sync_discord_presence()
         self.main_window.request_selected_cover()
+        self._refresh_autodj_sources()
+
+    def _refresh_autodj_sources(self):
+        """Rebuild generated queue rows after a library source changes."""
+        autodj_panel = getattr(self.main_window, "autodj_panel", None)
+        if autodj_panel is not None:
+            autodj_panel.refresh_programs()
+        if not hasattr(self.main_window, "fill_autodj_queue"):
+            return
+        self.main_window.autodj_last_signature = None
+        self.main_window.fill_autodj_queue(bypass_throttle=True)
 
     @guarded
     def edit_selected_tags(self, *_args):
@@ -594,6 +605,7 @@ class LibraryPanel(QWidget):
                 self.library.set_track_tags(path, tags)
             self.refresh_organization()
             self.refresh_catalog()
+            self._refresh_autodj_sources()
 
     def refresh_libraries(self):
         libraries = self.library.libraries()
@@ -637,6 +649,12 @@ class LibraryPanel(QWidget):
             self.library.update_library(item.data(Qt.UserRole), enabled=item.checkState() == Qt.Checked)
             self.refresh_catalog()
             self._refresh_filters()
+            self.refresh_organization()
+            autodj_panel = getattr(self.main_window, "autodj_panel", None)
+            if autodj_panel is not None:
+                autodj_panel.refresh_libraries()
+                autodj_panel.refresh_programs()
+            self._refresh_autodj_sources()
 
     @guarded
     def add_library(self, *_args):
@@ -669,7 +687,9 @@ class LibraryPanel(QWidget):
             self._start_scan(library_id)
 
     def _start_scan(self, library_id):
-        if library_id in self._scanning:
+        autodj_panel = getattr(self.main_window, "autodj_panel", None)
+        if (library_id in self._scanning
+                or library_id in getattr(autodj_panel, "scanning_libraries", set())):
             return
         worker = _LibraryWorker(lambda value: self.library.scan_library(value), library_id)
         worker.library_id = library_id
@@ -695,7 +715,12 @@ class LibraryPanel(QWidget):
                 "Exame concluído: {added} • sem alterações: {unchanged} • erros: {errors}"
             ).format(added=added, unchanged=unchanged, errors=errors))
         self.refresh_libraries()
+        self.refresh_organization()
         self.refresh_catalog()
+        autodj_panel = getattr(self.main_window, "autodj_panel", None)
+        if autodj_panel is not None:
+            autodj_panel.refresh_libraries()
+            autodj_panel.refresh_programs()
         self.main_window.autodj_last_signature = None
         self.main_window.fill_autodj_queue(bypass_throttle=True)
 
@@ -704,13 +729,25 @@ class LibraryPanel(QWidget):
         ids = self._selected_library_ids()
         if not ids:
             return
+        scanning = set(self._scanning)
+        autodj_panel = getattr(self.main_window, "autodj_panel", None)
+        scanning.update(getattr(autodj_panel, "scanning_libraries", set()))
+        if ids & scanning:
+            show_warning(self, translate("Remover pastas"), translate(
+                "Aguarde a indexação terminar antes de remover esta pasta."))
+            return
         if ask_question(self, translate("Remover pastas"),
                          translate("Remover pasta(s) e seus índices? O histórico será preservado.")) != QMessageBox.Yes:
             return
         for library_id in ids:
             self.library.remove_library(library_id)
         self.refresh_libraries()
+        self.refresh_organization()
         self.refresh_catalog()
+        autodj_panel = getattr(self.main_window, "autodj_panel", None)
+        if autodj_panel is not None:
+            autodj_panel.refresh_libraries()
+            autodj_panel.refresh_programs()
         self.main_window.save_state()
         self.main_window.autodj_last_signature = None
         self.main_window.fill_autodj_queue(bypass_throttle=True)
@@ -770,6 +807,7 @@ class LibraryPanel(QWidget):
             self.library.add_tracks_to_collection(collection["id"], paths)
             self.refresh_organization()
             self.refresh_catalog()
+            self._refresh_autodj_sources()
 
     @guarded
     def delete_selected_collection(self, *_args):
@@ -780,6 +818,10 @@ class LibraryPanel(QWidget):
             self.library.delete_collection(item.data(Qt.UserRole))
             self.refresh_organization()
             self.refresh_catalog()
+            autodj_panel = getattr(self.main_window, "autodj_panel", None)
+            if autodj_panel is not None:
+                autodj_panel.refresh_programs()
+            self._refresh_autodj_sources()
 
     @guarded
     def create_rotation_group(self, *_args):
@@ -798,6 +840,7 @@ class LibraryPanel(QWidget):
             self.library.set_track_rotation_groups(path, ids)
         self.refresh_organization()
         self.refresh_catalog()
+        self._refresh_autodj_sources()
 
     @guarded
     def assign_selected_groups(self, *_args):
@@ -813,6 +856,7 @@ class LibraryPanel(QWidget):
                 self.library.set_track_rotation_groups(path, ids)
             self.refresh_organization()
             self.refresh_catalog()
+            self._refresh_autodj_sources()
 
     @guarded
     def delete_selected_group(self, *_args):
@@ -823,6 +867,10 @@ class LibraryPanel(QWidget):
             self.library.delete_rotation_group(item.data(Qt.UserRole))
             self.refresh_organization()
             self.refresh_catalog()
+            autodj_panel = getattr(self.main_window, "autodj_panel", None)
+            if autodj_panel is not None:
+                autodj_panel.refresh_programs()
+            self._refresh_autodj_sources()
 
     def _tab_changed(self, index):
         if index == 3:

@@ -26,6 +26,7 @@ from .track_metadata import read_track_metadata
 ANALYSIS_SAMPLE_RATE = 8000
 ANALYSIS_WINDOW_MS = 200
 ANALYSIS_SEGMENT_SECONDS = 20
+MAX_PENDING_ANALYSES = 64
 DEFAULT_MAX_MIX_MS = 8000
 MAX_MIX_MS = 15000
 MAX_INTRO_CUE_MS = 1200
@@ -267,6 +268,11 @@ class TransitionAnalyzer(QObject):
 
     def request(self, path: str) -> None:
         if not path or path in self._pending:
+            return
+        # Rapid manual skipping can otherwise enqueue one FFmpeg job per
+        # visited track in the process-wide pool. Keep work bounded; playback
+        # already has a safe transition fallback when analysis is unavailable.
+        if len(self._pending) >= MAX_PENDING_ANALYSES:
             return
         self._pending.add(path)
         task = _AnalysisTask(path)

@@ -8,8 +8,7 @@ __pycache__/
 # Build and packaged releases
 /build/
 /dist/
-/release/*
-!/release/*/
+/release/
 *.egg-info/
 
 # Test and tool caches

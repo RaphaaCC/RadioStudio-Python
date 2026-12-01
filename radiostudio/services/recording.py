@@ -29,7 +29,10 @@ def unique_recording_path(directory: str | Path, format_name: str,
     extension = str(format_name).lower().lstrip(".")
     if extension not in SUPPORTED_FORMATS:
         raise ValueError("Formato de gravação inválido")
-    folder = Path(directory).expanduser()
+    folder_text = str(directory or "").strip()
+    if not folder_text:
+        raise ValueError("Selecione uma pasta para salvar a gravação.")
+    folder = Path(folder_text).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
     stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
     for sequence in range(10000):
@@ -81,7 +84,19 @@ class RecordingSession:
             target=self._writer, name="RadioStudioRecorder", daemon=True)
 
     def start(self) -> "RecordingSession":
-        self._thread.start()
+        try:
+            self._thread.start()
+        except RuntimeError as exc:
+            # If the OS refuses to create the writer thread, no worker exists
+            # to release the reserved filename or leave the starting state.
+            self._fail(f"O gravador não conseguiu iniciar a thread: {exc}")
+            self._ready.set()
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                LOG.warning("Não foi possível liberar a reserva de %s", self.path)
+            self._writer_finished.set()
+            raise RuntimeError(self.error) from exc
         if not self._ready.wait(8):
             self._fail("O gravador não iniciou dentro do prazo")
             self._stop_requested.set()

@@ -1,12 +1,14 @@
 import unittest
 import tempfile
 import json
+import base64
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QByteArray, QUrl, Qt
 from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtWidgets import QApplication, QSplitter, QWidget
 
 from radiostudio.i18n import SUPPORTED_LANGUAGES, set_language, translate
 from radiostudio.ui.persistence import (
@@ -116,6 +118,10 @@ class PersistenceRegressionTests(unittest.TestCase):
                     "enabled": True, "port": 8091, "auth_mode": "basic",
                     "allowed_origins": ["http://localhost:3000"],
                 }
+                self.mcp_config = {
+                    "enabled": True, "port": 8092, "bind_host": "100.64.0.5",
+                    "groups": ["status", "playback"],
+                }
                 self.language_preference = "system"
                 self.broadcast_was_running = False
                 self.discord_enabled = self.discord_share_track = False
@@ -138,6 +144,10 @@ class PersistenceRegressionTests(unittest.TestCase):
                 self.metadata_update_mode = "current"
                 self.metadata_update_interval_seconds = 30
                 self.explorer_folder = ""
+                self.main_splitter = SimpleNamespace(
+                    saveState=lambda: QByteArray(b"saved-main-splitter"))
+                self.explorer_splitter = SimpleNamespace(
+                    saveState=lambda: QByteArray(b"saved-explorer-splitter"))
                 self.broadcast_panel = SimpleNamespace(
                     profiles=[], local_config=lambda: {})
 
@@ -161,12 +171,61 @@ class PersistenceRegressionTests(unittest.TestCase):
         self.assertNotIn("password", saved["control_api"])
         self.assertNotIn("token", saved["control_api"])
         self.assertNotIn("super-secret-api-credential", state_text)
+        self.assertEqual(saved["mcp_server"], {
+            "enabled": True, "port": 8092, "bind_host": "100.64.0.5",
+            "groups": ["status", "playback"],
+        })
+        self.assertNotIn("token", saved["mcp_server"])
         self.assertEqual(saved["recording"], {
             "folder": "C:/RadioStudio Recordings", "format": "wav",
             "bitrate": 256, "auto_on_broadcast": True,
         })
         self.assertEqual(saved["recording_schedules"][0]["weekdays"], [0, 4])
         self.assertEqual(saved["recording_schedules"][0]["end"], "01:00")
+        self.assertEqual(base64.b64decode(saved["panel_splitter_states"]["main"]),
+                         b"saved-main-splitter")
+        self.assertEqual(base64.b64decode(saved["panel_splitter_states"]["explorer"]),
+                         b"saved-explorer-splitter")
+
+    def test_panel_splitter_states_restore_and_invalid_states_are_ignored(self):
+        app = QApplication.instance() or QApplication([])
+
+        def splitter_with_sizes(orientation, sizes):
+            splitter = QSplitter(orientation)
+            splitter.addWidget(QWidget())
+            splitter.addWidget(QWidget())
+            splitter.resize(800, 500)
+            splitter.setSizes(sizes)
+            splitter.show()
+            app.processEvents()
+            return splitter
+
+        source = splitter_with_sizes(Qt.Orientation.Horizontal, [250, 550])
+        vertical_source = splitter_with_sizes(Qt.Orientation.Vertical, [310, 190])
+        target = splitter_with_sizes(Qt.Orientation.Horizontal, [400, 400])
+        vertical_target = splitter_with_sizes(Qt.Orientation.Vertical, [250, 250])
+        expected_main = source.sizes()
+        expected_explorer = vertical_source.sizes()
+
+        class Harness(PersistenceMixin):
+            pass
+
+        harness = Harness()
+        harness.main_splitter = target
+        harness.explorer_splitter = vertical_target
+        harness._pending_panel_splitter_states = {
+            "main": base64.b64encode(bytes(source.saveState())).decode("ascii"),
+            "explorer": base64.b64encode(bytes(vertical_source.saveState())).decode("ascii"),
+            "unknown": "not-a-splitter",
+        }
+        PersistenceMixin.restore_panel_splitter_states(harness)
+        app.processEvents()
+
+        self.assertEqual(target.sizes(), expected_main)
+        self.assertEqual(vertical_target.sizes(), expected_explorer)
+        self.assertEqual(harness._pending_panel_splitter_states, {})
+        for widget in (source, vertical_source, target, vertical_target):
+            widget.close()
 
     def test_invalid_state_is_preserved_before_startup_continues(self):
         class Harness(PersistenceMixin):

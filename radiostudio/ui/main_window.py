@@ -1,7 +1,10 @@
 """Main RadioStudio window shell and UI assembly."""
 
 import hashlib
+import hmac
 import logging
+import re
+import secrets
 import tempfile
 import time
 import uuid
@@ -11,7 +14,7 @@ from PySide6.QtCore import QFileSystemWatcher, QSize, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QHeaderView, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
-    QVBoxLayout,
+    QSizePolicy, QVBoxLayout,
 )
 
 from ._shared import *
@@ -45,6 +48,10 @@ from ..services.control_api import (
     APICommandBridge, API_DEFAULT_PORT, APIError, ControlAPIServer,
     get_api_basic_credentials, get_api_token, parse_allowed_origins,
 )
+from ..services.mcp_server import (
+    MCP_DEFAULT_PORT, MCP_GROUPS, MCP_LIBRARY_READ_TOOLS, MCPServer, get_mcp_token,
+    validate_mcp_filters,
+)
 from ..services.audio_paths import audio_path_key, same_audio_path
 from ..services.cover_art import CoverArtLoader
 from ..config import (ABOUT_LOGO_FILE, APP_DIR, APP_NAME, APP_VERSION,
@@ -54,6 +61,13 @@ from ..i18n import current_preference, translate
 from .icons import (app_icon, apply_app_icon, explorer_icon,
                     translated_icon_label, ui_icon)
 from .studio_widgets import CoverArtLabel
+
+_MCP_TRACK_ID_SALT = secrets.token_bytes(32)
+_MCP_LIBRARY_WRITE_TOOLS = frozenset({
+    "add_indexed_folder", "remove_indexed_folder", "update_track_metadata",
+    "create_collection", "create_rotation_group", "set_track_rotation_groups",
+    "save_autodj_program", "add_tracks_to_queue",
+})
 
 
 class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControllerMixin,
@@ -88,10 +102,15 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
             "enabled": False, "port": API_DEFAULT_PORT,
             "auth_mode": "token", "allowed_origins": [],
         }
+        self.mcp_config = {
+            "enabled": False, "port": MCP_DEFAULT_PORT,
+            "bind_host": "127.0.0.1", "groups": list(MCP_GROUPS),
+        }
         self._api_queue_signature = None
         self._api_queue_revision = uuid.uuid4().int & ((1 << 52) - 1)
         self._active_settings_dialog = None
         self._skip_state_save = False
+        self._pending_panel_splitter_states = {}
         self.music_library_fallback = False
         try:
             self.music_library = MusicLibrary()
@@ -206,6 +225,8 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         self.player = QMediaPlayer(self)
         self.control_api_bridge = APICommandBridge(self._handle_control_api_request, self)
         self.control_api = ControlAPIServer(self.control_api_bridge.dispatch)
+        self.mcp_server = MCPServer(
+            self.control_api_bridge.dispatch, read_dispatch=self._dispatch_mcp_library_read)
         self.player_slot_a = self.player
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
@@ -294,6 +315,7 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         self.setup_tray()
         QTimer.singleShot(0, self.restore_playback)
         QTimer.singleShot(0, self._start_control_api_after_startup)
+        QTimer.singleShot(0, self._start_mcp_after_startup)
         QTimer.singleShot(500, self.restore_broadcast)
         self.scheduler_timer = QTimer(self)
         self.scheduler_timer.timeout.connect(self.check_schedule)
@@ -313,13 +335,59 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
                     "A API REST não iniciou: {error}").format(
                         error=error or "falha não especificada"))
 
+    def _start_mcp_after_startup(self):
+        if not self.is_quitting and self.mcp_config.get("enabled"):
+            started, error = self._configure_mcp_server()
+            if not started:
+                logging.getLogger("radiostudio").warning(
+                    translate("O servidor MCP não iniciou (%s)"),
+                    error or "falha não especificada")
+
+    def _refresh_control_bridge_state(self):
+        bridge = getattr(self, "control_api_bridge", None)
+        if bridge is not None:
+            api = getattr(self, "control_api", None)
+            mcp = getattr(self, "mcp_server", None)
+            bridge.set_active(bool(getattr(api, "running", False)
+                                   or getattr(mcp, "running", False)))
+
+    def _configure_mcp_server(self):
+        bridge = getattr(self, "control_api_bridge", None)
+        if bridge is not None:
+            bridge.invalidate_pending()
+        self.mcp_server.stop()
+        RadioStudio._refresh_control_bridge_state(self)
+        config = self.mcp_config
+        if not config.get("enabled"):
+            RadioStudio._refresh_control_bridge_state(self)
+            return True, ""
+        try:
+            token = get_mcp_token() or ""
+            if not token:
+                raise RuntimeError("Token MCP não encontrado no gerenciador de credenciais.")
+            groups = [group for group in config.get("groups", []) if group in MCP_GROUPS]
+            self.mcp_server.start(
+                host=config.get("bind_host", "127.0.0.1"),
+                port=config.get("port", MCP_DEFAULT_PORT), token=token,
+                enabled_groups=groups)
+            RadioStudio._refresh_control_bridge_state(self)
+            return True, ""
+        except Exception as exc:
+            self.mcp_server.stop()
+            RadioStudio._refresh_control_bridge_state(self)
+            logging.getLogger("radiostudio").warning(
+                "Falha ao iniciar o servidor MCP (%s)", type(exc).__name__)
+            return False, str(exc)
+
     def _configure_control_api_server(self):
         bridge = getattr(self, "control_api_bridge", None)
         if bridge is not None:
-            bridge.set_active(False)
+            bridge.invalidate_pending()
         self.control_api.stop()
+        RadioStudio._refresh_control_bridge_state(self)
         config = self.control_api_config
         if not config.get("enabled"):
+            RadioStudio._refresh_control_bridge_state(self)
             return True, ""
         try:
             auth_mode = config.get("auth_mode", "token")
@@ -336,17 +404,15 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
                     return False, "Token não encontrado no Gerenciador de Credenciais."
             else:
                 return False, "Modo de autenticação inválido."
-            if bridge is not None:
-                bridge.set_active(True)
             self.control_api.start(
                 host="0.0.0.0", port=config.get("port", API_DEFAULT_PORT),
                 auth_mode=auth_mode, username=username, password=password, token=token,
                 allowed_origins=config.get("allowed_origins", []))
+            RadioStudio._refresh_control_bridge_state(self)
             return True, ""
         except Exception as exc:
-            if bridge is not None:
-                bridge.set_active(False)
             self.control_api.stop()
+            RadioStudio._refresh_control_bridge_state(self)
             logging.getLogger("radiostudio").warning(
                 "Falha ao iniciar o servidor da API REST na porta %s (%s)",
                 config.get("port", API_DEFAULT_PORT), type(exc).__name__)
@@ -449,6 +515,8 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         if self.is_quitting:
             raise APIError(503, "application_shutting_down",
                            "RadioStudio is shutting down.")
+        if isinstance(operation, str) and operation.startswith("mcp:"):
+            return self._handle_mcp_tool(operation.partition(":")[2], payload)
         if operation == "status":
             return self._control_api_status()
         if operation == "broadcast":
@@ -499,6 +567,433 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
             return self._control_api_queue()
         raise APIError(404, "not_found", "Unsupported API operation.")
 
+    @staticmethod
+    def _mcp_track_id(path):
+        digest = hmac.new(_MCP_TRACK_ID_SALT,
+                          audio_path_key(path).encode("utf-8"), hashlib.sha256).hexdigest()
+        return "track_" + digest[:40]
+
+    def _mcp_catalog_rows(self, *, query="", sort_by="title"):
+        rows = self.music_library.catalog_tracks(search=query, sort_by=sort_by)
+        return rows
+
+    def _mcp_track_index(self):
+        rows = self._mcp_catalog_rows()
+        return {self._mcp_track_id(row.get("path", "")): row
+                for row in rows if row.get("path")}
+
+    def _mcp_track_path(self, track_id, payload):
+        resolved_paths = payload.get("_resolved_track_paths")
+        if isinstance(resolved_paths, dict) and track_id in resolved_paths:
+            path = resolved_paths[track_id]
+            if (not isinstance(path, str) or self._mcp_track_id(path) != track_id
+                    or not self.music_library.is_enabled_track_path(path)):
+                raise ValueError("A faixa não existe mais no catálogo.")
+            return path
+        row = self._mcp_track_index().get(track_id)
+        if row is None:
+            raise ValueError("A faixa não existe mais no catálogo.")
+        return row["path"]
+
+    @staticmethod
+    def _mcp_public_track(row):
+        return {
+            "track_id": RadioStudio._mcp_track_id(row.get("path", "")),
+            "title": str(row.get("title", "") or ""),
+            "artist": str(row.get("artist", "") or ""),
+            "album": str(row.get("album", "") or ""),
+            "albumartist": str(row.get("albumartist", "") or ""),
+            "genre": str(row.get("genre", "") or ""),
+            "year": str(row.get("year", "") or ""),
+            "composer": str(row.get("composer", "") or ""),
+            "duration": float(row.get("duration", 0) or 0),
+            "tags": list(row.get("tags", []) or []),
+            "collection_names": list(row.get("collection_names", []) or []),
+            "group_names": list(row.get("group_names", []) or []),
+        }
+
+    def _dispatch_mcp_library_read(self, operation, payload):
+        """Run SQLite-only MCP reads on the HTTP worker, not the Qt thread."""
+        if self.is_quitting:
+            raise APIError(503, "application_shutting_down",
+                           "RadioStudio is shutting down.")
+        if self.music_library_fallback:
+            raise ValueError(
+                "A biblioteca está usando um índice temporário; consulte ou altere os dados depois de reconectar o banco principal.")
+        library = self.music_library
+        name = operation.partition(":")[2]
+        if name == "search_library":
+            query = str(payload.get("query", ""))[:256]
+            sort_by = payload.get("sort_by", "title")
+            if sort_by not in {"title", "artist", "album", "genre", "year", "duration"}:
+                raise ValueError("Campo de ordenação inválido.")
+            rows = [self._mcp_public_track(row)
+                    for row in self._mcp_catalog_rows(query=query, sort_by=sort_by)]
+            offset = max(0, min(1_000_000, int(payload.get("offset", 0))))
+            limit = max(1, min(100, int(payload.get("limit", 50))))
+            return {"total": len(rows), "offset": offset, "limit": limit,
+                    "next_offset": offset + limit if offset + limit < len(rows) else None,
+                    "tracks": rows[offset:offset + limit]}
+        if name == "list_indexed_folders":
+            return {"folders": [{"library_id": str(row.get("id", "")),
+                                 "name": str(row.get("name", "")),
+                                 "enabled": bool(row.get("enabled")),
+                                 "track_count": int(row.get("track_count", 0) or 0),
+                                 "last_scan": float(row.get("last_scan", 0) or 0)}
+                                for row in library.libraries()]}
+        if name == "get_play_history":
+            limit = max(1, min(100, int(payload.get("limit", 50))))
+            after_id = payload.get("after_id")
+            if after_id is not None:
+                rows = library.history_after_id(max(0, int(after_id)), limit,
+                                                order_by_id=True)
+                initial_cursor = None
+            else:
+                rows, initial_cursor = library.recent_history_with_cursor(limit)
+            items = [{"id": int(row.get("id", 0)),
+                      "track_id": self._mcp_track_id(row.get("path", "")),
+                      "title": str(row.get("title", "") or ""),
+                      "artist": str(row.get("artist", "") or ""),
+                      "album": str(row.get("album", "") or ""),
+                      "genre": str(row.get("genre", "") or ""),
+                      "played_at": float(row.get("played_at", 0) or 0),
+                      "duration": float(row.get("duration", 0) or 0)}
+                     for row in rows]
+            next_after_id = (items[-1]["id"] if after_id is not None and items
+                             else after_id if after_id is not None
+                             else initial_cursor if items else None)
+            return {"items": items, "next_after_id": next_after_id}
+        if name == "list_collections":
+            return {"collections": [{"id": str(item.get("id", "")),
+                                     "name": str(item.get("name", "")),
+                                     "kind": str(item.get("kind", "")),
+                                     "criteria": {key: value for key, value in
+                                                  (item.get("criteria") or {}).items()
+                                                  if key in {"genres", "genre", "artists", "artist",
+                                                             "include_keywords",
+                                                             "exclude_keywords", "year_from", "year_to",
+                                                             "keyword_fields"}},
+                                     "track_count": int(item.get("track_count", 0) or 0)}
+                                    for item in library.collections()]}
+        if name == "list_rotation_groups":
+            return {"groups": library.rotation_groups()}
+        if name == "resolve_track_ids":
+            track_ids = payload.get("track_ids", [])
+            if not isinstance(track_ids, list) or len(track_ids) > 500:
+                raise ValueError("A lista de IDs de faixas é inválida.")
+            requested = {str(track_id) for track_id in track_ids}
+            resolved = {}
+            for row in self._mcp_catalog_rows():
+                path = str(row.get("path", "") or "")
+                track_id = self._mcp_track_id(path) if path else ""
+                if track_id in requested:
+                    resolved[track_id] = path
+            if set(resolved) != requested:
+                raise ValueError("Uma ou mais faixas não existem mais no catálogo.")
+            return resolved
+        raise APIError(404, "unknown_tool", "Ferramenta MCP não reconhecida.")
+
+    def _handle_mcp_tool(self, name, payload):
+        if (self.music_library_fallback
+                and name in MCP_LIBRARY_READ_TOOLS | _MCP_LIBRARY_WRITE_TOOLS):
+            raise ValueError(
+                "A biblioteca está usando um índice temporário; consulte ou altere os dados depois de reconectar o banco principal.")
+        library = self.music_library
+        if name == "get_radio_status":
+            return self._control_api_status()
+        if name == "get_broadcast_status":
+            return self._control_api_broadcast()
+        if name == "get_broadcast_cover":
+            cover = self._control_api_broadcast_cover()
+            if not cover.get("data"):
+                raise ValueError("Não há capa de transmissão disponível.")
+            return {"_mcp_image": True, "data": bytes(cover["data"]),
+                    "mime_type": str(cover.get("mime_type") or "application/octet-stream")}
+        if name == "get_queue":
+            return self._control_api_queue()
+        if name == "reorder_queue":
+            return self._handle_control_api_request("reorder_queue", payload)
+        if name == "control_playback":
+            return self._handle_control_api_request("playback", payload)
+        if name == "search_library":
+            query = str(payload.get("query", ""))[:256]
+            sort_by = payload.get("sort_by", "title")
+            if sort_by not in {"title", "artist", "album", "genre", "year", "duration"}:
+                raise ValueError("Campo de ordenação inválido.")
+            rows = [self._mcp_public_track(row)
+                    for row in self._mcp_catalog_rows(query=query, sort_by=sort_by)]
+            offset = max(0, min(1_000_000, int(payload.get("offset", 0))))
+            limit = max(1, min(100, int(payload.get("limit", 50))))
+            return {"total": len(rows), "offset": offset, "limit": limit,
+                    "next_offset": offset + limit if offset + limit < len(rows) else None,
+                    "tracks": rows[offset:offset + limit]}
+        if name == "list_indexed_folders":
+            return {"folders": [{"library_id": str(row.get("id", "")),
+                                 "name": str(row.get("name", "")),
+                                 "enabled": bool(row.get("enabled")),
+                                 "track_count": int(row.get("track_count", 0) or 0),
+                                 "last_scan": float(row.get("last_scan", 0) or 0)}
+                                for row in library.libraries()]}
+        if name == "get_play_history":
+            limit = max(1, min(100, int(payload.get("limit", 50))))
+            after_id = payload.get("after_id")
+            if after_id is not None:
+                rows = library.history_after_id(max(0, int(after_id)), limit,
+                                                order_by_id=True)
+                initial_cursor = None
+            else:
+                rows, initial_cursor = library.recent_history_with_cursor(limit)
+            items = [{"id": int(row.get("id", 0)),
+                      "track_id": self._mcp_track_id(row.get("path", "")),
+                      "title": str(row.get("title", "") or ""),
+                      "artist": str(row.get("artist", "") or ""),
+                      "album": str(row.get("album", "") or ""),
+                      "genre": str(row.get("genre", "") or ""),
+                      "played_at": float(row.get("played_at", 0) or 0),
+                      "duration": float(row.get("duration", 0) or 0)}
+                     for row in rows]
+            next_after_id = (items[-1]["id"] if after_id is not None and items
+                             else after_id if after_id is not None
+                             else initial_cursor if items else None)
+            return {"items": items, "next_after_id": next_after_id}
+        if name == "list_collections":
+            return {"collections": [{"id": str(item.get("id", "")),
+                                     "name": str(item.get("name", "")),
+                                     "kind": str(item.get("kind", "")),
+                                     "criteria": {key: value for key, value in
+                                                  (item.get("criteria") or {}).items()
+                                                  if key in {"genres", "genre", "artists", "artist",
+                                                             "include_keywords",
+                                                             "exclude_keywords", "year_from", "year_to",
+                                                             "keyword_fields"}},
+                                     "track_count": int(item.get("track_count", 0) or 0)}
+                                    for item in library.collections()]}
+        if name == "list_rotation_groups":
+            return {"groups": library.rotation_groups()}
+        if name == "add_indexed_folder":
+            root = str(payload.get("folder_path", "")).strip()
+            name_value = str(payload.get("name", "")).strip()
+            library_id = library.add_library(name_value, root)
+            actual_name = next((str(item.get("name", ""))
+                                for item in library.libraries()
+                                if str(item.get("id", "")) == library_id), name_value)
+            panel = getattr(self, "library_panel", None)
+            if panel is not None:
+                panel.refresh_libraries()
+                panel._start_scan(library_id)
+            else:
+                self.autodj_panel.refresh_libraries()
+                self.autodj_panel._start_scan(library_id)
+            return {"library_id": library_id, "name": actual_name, "indexing": True}
+        if name == "remove_indexed_folder":
+            library_id = str(payload.get("library_id", ""))
+            panel = getattr(self, "library_panel", None)
+            autodj_panel = getattr(self, "autodj_panel", None)
+            scanning = set(getattr(panel, "_scanning", set()))
+            scanning.update(getattr(autodj_panel, "scanning_libraries", set()))
+            if library_id in scanning:
+                raise ValueError("Aguarde a indexação terminar antes de remover esta pasta.")
+            if not any(str(item.get("id")) == library_id for item in library.libraries()):
+                raise ValueError("Pasta indexada não encontrada.")
+            library.remove_library(library_id)
+            if panel is not None:
+                panel.refresh_libraries()
+                panel.refresh_organization()
+                panel.refresh_catalog()
+            if getattr(self, "autodj_panel", None) is not None:
+                self.autodj_panel.refresh_libraries()
+                self.autodj_panel.refresh_programs()
+            self.autodj_last_signature = None
+            self.fill_autodj_queue(bypass_throttle=True)
+            return {"removed": True, "audio_files_deleted": False}
+        if name == "update_track_metadata":
+            track_id = str(payload.get("track_id", ""))
+            path = self._mcp_track_path(track_id, payload)
+            fields = payload.get("fields")
+            allowed = {"title", "artist", "album", "albumartist", "genre", "year",
+                       "track", "composer", "comments", "lyrics"}
+            if not isinstance(fields, dict) or not fields or not set(fields).issubset(allowed):
+                raise ValueError("Informe campos válidos para alterar os metadados internos.")
+            active = any(same_audio_path(path, self.tracks[index])
+                         for index in [self.current_index] if 0 <= index < len(self.tracks))
+            result = library.save_metadata(path, fields, target="internal", active=active)
+            panel = getattr(self, "library_panel", None)
+            if panel is not None:
+                panel.refresh_catalog()
+            self.refresh_playlist()
+            self.autodj_last_signature = None
+            self.fill_autodj_queue(bypass_throttle=True)
+            return {"updated": True, "target": "internal", **result}
+        if name == "create_collection":
+            kind = str(payload.get("kind", "manual"))
+            if kind not in {"manual", "smart"}:
+                raise ValueError("O tipo de coleção precisa ser manual ou smart.")
+            ids = payload.get("track_ids", [])
+            if not isinstance(ids, list) or len(ids) > 500:
+                raise ValueError("A lista de faixas da coleção é inválida ou muito grande.")
+            paths = payload.get("_resolved_track_paths")
+            if isinstance(paths, dict):
+                if set(paths) != set(ids):
+                    raise ValueError("Uma ou mais faixas não estão no catálogo atual.")
+                collection_paths = [self._mcp_track_path(track_id, payload) for track_id in ids]
+            else:
+                index = self._mcp_track_index()
+                if any(track_id not in index for track_id in ids):
+                    raise ValueError("Uma ou mais faixas não estão no catálogo atual.")
+                collection_paths = [index[track_id]["path"] for track_id in ids]
+            criteria = payload.get("criteria", {})
+            criteria = validate_mcp_filters(criteria, label="critérios da coleção")
+            if kind == "manual" and criteria:
+                raise ValueError("Critérios só podem ser informados para uma coleção inteligente.")
+            if kind == "smart" and ids:
+                raise ValueError("Faixas individuais só podem ser informadas em uma coleção manual.")
+            collection_id = library.save_collection(
+                str(payload.get("name", "")), kind=kind, criteria=criteria,
+                paths=collection_paths)
+            panel = getattr(self, "library_panel", None)
+            if panel is not None:
+                panel.refresh_organization()
+                panel.refresh_catalog()
+            self.autodj_panel.refresh_libraries()
+            self.autodj_last_signature = None
+            self.fill_autodj_queue(bypass_throttle=True)
+            return {"collection_id": collection_id, "name": str(payload.get("name", "")).strip(),
+                    "kind": kind}
+        if name == "create_rotation_group":
+            group_id = str(payload.get("group_id") or "").strip()
+            if group_id and not any(
+                    str(group.get("id")) == group_id
+                    for group in library.rotation_groups()):
+                raise ValueError("O grupo de rotação indicado não existe.")
+            group_id = library.save_rotation_group(
+                str(payload.get("name", "")), float(payload.get("weight", 1.0)),
+                group_id=group_id or None)
+            panel = getattr(self, "library_panel", None)
+            if panel is not None:
+                panel.refresh_organization()
+            self.autodj_panel.refresh_libraries()
+            self.autodj_last_signature = None
+            self.fill_autodj_queue(bypass_throttle=True)
+            return {"group_id": group_id, "name": str(payload.get("name", "")).strip(),
+                    "weight": float(payload.get("weight", 1.0))}
+        if name == "set_track_rotation_groups":
+            track_id = str(payload.get("track_id", ""))
+            path = self._mcp_track_path(track_id, payload)
+            group_ids = payload.get("group_ids", [])
+            known_groups = {str(group["id"]) for group in library.rotation_groups()}
+            if not isinstance(group_ids, list) or not set(group_ids).issubset(known_groups):
+                raise ValueError("Faixa ou grupo de rotação inválido.")
+            library.set_track_rotation_groups(path, group_ids)
+            panel = getattr(self, "library_panel", None)
+            if panel is not None:
+                panel.refresh_organization()
+                panel.refresh_catalog()
+            if getattr(self, "autodj_panel", None) is not None:
+                self.autodj_panel.refresh_programs()
+            self.autodj_last_signature = None
+            self.fill_autodj_queue(bypass_throttle=True)
+            return {"updated": True, "track_id": track_id, "group_ids": group_ids}
+        if name == "list_autodj_programs":
+            return {"programs": self.autodj_programs}
+        if name == "save_autodj_program":
+            program = payload.get("program")
+            if not isinstance(program, dict):
+                raise ValueError("Bloco do AutoDJ inválido.")
+            program = dict(program)
+            requested_id = str(program.get("id") or "").strip()
+            if (not str(program.get("name", "")).strip()
+                    or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(program.get("start", ""))) is None
+                    or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(program.get("end", ""))) is None
+                    or program["start"] == program["end"]):
+                raise ValueError("O bloco precisa de nome e intervalo de horário válido.")
+            days = program.get("days")
+            if not isinstance(days, list) or not days or any(type(day) is not int or day not in range(7) for day in days):
+                raise ValueError("Selecione ao menos um dia válido da semana.")
+            library_ids = program.get("library_ids", [])
+            known_libraries = {str(row["id"]) for row in library.libraries()}
+            if not isinstance(library_ids, list) or not set(map(str, library_ids)).issubset(known_libraries):
+                raise ValueError("O bloco referencia uma pasta que não está mais indexada.")
+            program["library_ids"] = list(dict.fromkeys(map(str, library_ids)))
+            program["days"] = sorted(set(days))
+            if "enabled" in program and not isinstance(program["enabled"], bool):
+                raise ValueError("O estado do bloco precisa ser verdadeiro ou falso.")
+            program["name"] = str(program["name"]).strip()
+            program["enabled"] = program.get("enabled", True)
+            try:
+                priority = int(program.get("priority", 0))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("A prioridade do bloco é inválida.") from exc
+            if not -100 <= priority <= 100:
+                raise ValueError("A prioridade precisa ficar entre -100 e 100.")
+            program["priority"] = priority
+            known_collections = {str(item["id"]) for item in library.collections()}
+            known_groups = {str(item["id"]) for item in library.rotation_groups()}
+            known_tags = {str(item) for item in library.unique_tags()}
+            sources = program.get("sources", [])
+            if not isinstance(sources, list) or len(sources) > 100:
+                raise ValueError("A lista de fontes do bloco é inválida.")
+            clean_sources = []
+            for source in sources:
+                if not isinstance(source, dict) or source.get("type") not in {
+                        "library", "collection", "group", "tag"}:
+                    raise ValueError("Uma fonte do bloco é inválida.")
+                source_type = source["type"]
+                source_id = str(source.get("id", ""))
+                available_ids = {"library": known_libraries, "collection": known_collections,
+                                 "group": known_groups, "tag": known_tags}[source_type]
+                if source_id not in available_ids:
+                    raise ValueError("Uma fonte do bloco não existe mais.")
+                clean_source = {"type": source_type, "id": source_id}
+                if "weight" in source:
+                    try:
+                        weight = float(source["weight"])
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ValueError("O peso de uma fonte do bloco é inválido.") from exc
+                    if not 0.01 <= weight <= 100:
+                        raise ValueError("O peso das fontes precisa ficar entre 0,01 e 100.")
+                    clean_source["weight"] = weight
+                clean_sources.append(clean_source)
+            program["sources"] = clean_sources
+            filters = program.get("filters", {})
+            program["filters"] = validate_mcp_filters(filters, label="filtros do bloco")
+            program["id"] = requested_id or uuid.uuid4().hex
+            existing = next((i for i, row in enumerate(self.autodj_programs)
+                             if str(row.get("id")) == program["id"]), None)
+            if existing is None:
+                if requested_id:
+                    raise ValueError("O bloco indicado para edição não existe.")
+                self.autodj_programs.append(program)
+            else:
+                self.autodj_programs[existing] = program
+            self.save_state()
+            self.autodj_panel.refresh_programs()
+            self.autodj_last_signature = None
+            self.fill_autodj_queue(bypass_throttle=True)
+            return {"program": program}
+        if name == "add_tracks_to_queue":
+            ids = payload.get("track_ids", [])
+            paths = payload.get("_resolved_track_paths")
+            if not isinstance(ids, list) or not ids or len(ids) > 100:
+                raise ValueError("Uma ou mais faixas não existem no catálogo.")
+            if isinstance(paths, dict):
+                if set(paths) != set(ids):
+                    raise ValueError("Uma ou mais faixas não existem no catálogo.")
+                track_paths = [self._mcp_track_path(track_id, payload) for track_id in ids]
+            else:
+                index = self._mcp_track_index()
+                if any(item not in index for item in ids):
+                    raise ValueError("Uma ou mais faixas não existem no catálogo.")
+                track_paths = [index[track_id]["path"] for track_id in ids]
+            if any(not Path(path).is_file() for path in track_paths):
+                raise ValueError("Uma ou mais faixas do catálogo não estão mais disponíveis no disco.")
+            for path in track_paths:
+                self.tracks.append(path)
+                self.track_sources.append("manual")
+            self.refresh_playlist()
+            self.save_state()
+            return {"added": len(ids), "queue": self._control_api_queue()}
+        raise APIError(404, "unknown_tool", "Ferramenta MCP não reconhecida.")
+
     def build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
@@ -519,13 +1014,21 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         self.player_controls = self.build_player_controls()
 
         splitter = QSplitter(Qt.Horizontal)
+        self.main_splitter = splitter
+        splitter.setHandleWidth(9)
+        splitter.setChildrenCollapsible(False)
         main.addWidget(splitter, 1)
         explorer_panel = QWidget()
+        explorer_panel.setMinimumWidth(180)
         explorer_layout = QVBoxLayout(explorer_panel)
         explorer_layout.setContentsMargins(0, 0, 0, 0)
         explorer_splitter = QSplitter(Qt.Vertical)
+        self.explorer_splitter = explorer_splitter
+        explorer_splitter.setHandleWidth(9)
+        explorer_splitter.setChildrenCollapsible(False)
         explorer_layout.addWidget(explorer_splitter)
         browser_panel = QWidget()
+        browser_panel.setMinimumHeight(180)
         browser_layout = QVBoxLayout(browser_panel)
         browser_layout.setContentsMargins(0, 0, 0, 0)
         browser_layout.setSpacing(3)
@@ -656,6 +1159,7 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         splitter.addWidget(explorer_panel)
 
         playlist_panel = QWidget()
+        playlist_panel.setMinimumWidth(360)
         playlist_layout = QVBoxLayout(playlist_panel)
         self.playlist_layout = playlist_layout
         playlist_layout.setContentsMargins(0, 0, 0, 0)
@@ -698,6 +1202,12 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         splitter.addWidget(playlist_panel)
 
         tabs = QTabWidget()
+        # The many feature tabs have a wide combined size hint. Ignore that hint
+        # so it does not force the queue and library panes into narrow columns.
+        tabs.setMinimumWidth(300)
+        tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        tabs.setUsesScrollButtons(True)
+        tabs.setElideMode(Qt.ElideRight)
         tabs.setIconSize(QSize(20, 20))
         schedule_page = QWidget()
         schedule_layout = QVBoxLayout(schedule_page)
@@ -760,7 +1270,10 @@ class RadioStudio(EventLogMixin, ExplorerMixin, PlaylistMixin, SettingsControlle
         tabs.addTab(self.recording_panel, ui_icon("recording"),
                     translated_icon_label("⏺ Gravação", "⏺"))
         splitter.addWidget(tabs)
-        splitter.setSizes([260, 620, 370])
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        splitter.setStretchFactor(2, 1)
+        splitter.setSizes([260, 700, 300])
         self.build_menu_bar()
         self.statusBar().showMessage(translate("Pronto"))
         self.clock_timer = QTimer(self)

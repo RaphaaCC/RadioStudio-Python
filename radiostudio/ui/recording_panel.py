@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QTime, QTimer
@@ -95,9 +96,15 @@ class RecordingScheduleDialog(QDialog):
 
     def _accept_if_valid(self):
         try:
-            validate_recording_schedule(self.value())
+            schedule = validate_recording_schedule(self.value())
         except ValueError as exc:
             show_warning(self, translate("Agenda de gravação"), translate(str(exc)))
+            return
+        if (schedule["type"] == "once" and schedule["enabled"]
+                and datetime.combine(self.date.date().toPython(),
+                                     self.start.time().toPython()) <= datetime.now()):
+            show_warning(self, translate("Agenda de gravação"), translate(
+                "A data de uma agenda de gravação ativa precisa ser futura."))
             return
         self.accept()
 
@@ -309,8 +316,11 @@ class RecordingPanel(QWidget):
         self.status.setText(translate("Estado: {state}").format(state=states.get(state, state)))
         self.duration.setText(translate("Duração: {duration}").format(
             duration=clock_duration(session.elapsed_seconds if session else 0)))
+        current_path = session.path if session else None
+        if session and state == "error" and session.partial_path.is_file():
+            current_path = session.partial_path
         self.current_file.setText(translate("Arquivo: {path}").format(
-            path=str(session.path) if session else translate("Nenhum arquivo")))
+            path=str(current_path) if current_path else translate("Nenhum arquivo")))
         self.start_button.setEnabled(not (session and session.busy))
         self.pause_button.setEnabled(bool(session and state in {"recording", "paused"}))
         self.pause_button.setText(translate("Retomar" if state == "paused" else "Pausar"))

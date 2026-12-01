@@ -11,7 +11,7 @@ from ..services.schedule_engine import (
     latest_occurrence_at_or_before, next_occurrence, normalize_event, occurrence_key,
 )
 from .event_dialog import EventDialog
-from .playlist import m3u_entries
+from .playlist import m3u_entries, resolve_m3u_entry
 
 
 LATE_GRACE = timedelta(minutes=5)
@@ -184,10 +184,7 @@ class SchedulerMixin:
         paths = []
         missing = 0
         for line in lines:
-            candidate = Path(line).expanduser()
-            if not candidate.is_absolute():
-                candidate = target.parent / candidate
-            candidate_text = str(candidate.resolve())
+            candidate_text = resolve_m3u_entry(line, target.parent)
             if Path(candidate_text).is_file():
                 paths.append(candidate_text)
             else:

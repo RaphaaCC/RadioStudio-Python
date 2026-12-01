@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
@@ -18,6 +19,25 @@ def m3u_entries(lines):
         if line and not line.startswith("#"):
             result.append(line)
     return result
+
+
+_WINDOWS_ABSOLUTE_M3U_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
+def resolve_m3u_entry(line: str, base: Path) -> str:
+    """Resolve relative M3U entries without rewriting foreign absolute paths."""
+    line = str(line)
+    if _WINDOWS_ABSOLUTE_M3U_PATH.match(line):
+        return line
+    # M3U files written on Windows commonly use backslashes for relative
+    # entries. On POSIX, pathlib treats those as ordinary filename characters
+    # unless the separators are translated before joining the playlist folder.
+    if os.name != "nt" and "\\" in line:
+        line = line.replace("\\", "/")
+    candidate = Path(line).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+    return str((base / candidate).resolve())
 
 
 class _FolderScanSignals(QObject):
@@ -273,13 +293,32 @@ class PlaylistMixin:
         path, _ = QFileDialog.getOpenFileName(self, translate("Abrir playlist"), "", translate("Playlist (*.m3u *.m3u8)"))
         if not path:
             return
+        active_path = ""
+        active_source = "manual"
+        if (0 <= self.current_index < len(self.tracks)
+                and self.player.playbackState() in (
+                    QMediaPlayer.PlayingState, QMediaPlayer.PausedState)):
+            candidate = self.tracks[self.current_index]
+            if Path(candidate).is_file():
+                active_path = candidate
+                if self.current_index < len(self.track_sources):
+                    active_source = self.track_sources[self.current_index]
         self.cancel_pending_transition()
         base = Path(path).parent
         lines = m3u_entries(Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines())
-        self.tracks = [str((base / line).resolve()) if not Path(line).is_absolute() else line
-                       for line in lines]
-        self.track_sources = ["manual"] * len(self.tracks)
+        loaded_tracks = [resolve_m3u_entry(line, base) for line in lines]
+        self.tracks = loaded_tracks
+        self.track_sources = ["manual"] * len(loaded_tracks)
         self.current_index = -1
+        if active_path:
+            self.current_index = next((index for index, candidate in enumerate(loaded_tracks)
+                                       if same_audio_path(candidate, active_path)), -1)
+            if self.current_index < 0:
+                # Keep the live deck represented in the queue so end-of-track
+                # handling can advance into the newly loaded playlist.
+                self.tracks.insert(0, active_path)
+                self.track_sources.insert(0, active_source)
+                self.current_index = 0
         self.refresh_playlist()
         self.save_state()
 

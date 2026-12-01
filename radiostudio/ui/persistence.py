@@ -5,6 +5,9 @@ import math
 import os
 import shutil
 import uuid
+import base64
+
+from PySide6.QtCore import QByteArray
 
 from ._shared import *
 from ..config import DISCORD_APPLICATION_ID
@@ -13,6 +16,7 @@ from ..services.audio_paths import same_audio_path
 from ..services.audio_inputs import INPUT_CHANNELS
 from ..services.discord_presence import validate_public_cover_url, validate_public_radio_url
 from ..services.control_api import API_DEFAULT_PORT, parse_allowed_origins
+from ..services.mcp_server import MCP_DEFAULT_PORT, MCP_GROUPS, validate_bind_host
 from ..services.process_priority import apply_process_priority, normalize_process_priority
 from ..services.recording import sanitize_recording_schedules, SUPPORTED_BITRATES
 from ..services.schedule_engine import normalize_event
@@ -134,6 +138,15 @@ class PersistenceMixin:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if not isinstance(state, dict):
                 raise ValueError("O arquivo de estado precisa conter um objeto JSON.")
+            saved_splitter_states = state.get("panel_splitter_states", {})
+            if isinstance(saved_splitter_states, dict):
+                self._pending_panel_splitter_states = {
+                    name: value for name, value in saved_splitter_states.items()
+                    if name in {"main", "explorer"} and isinstance(value, str)
+                    and 0 < len(value) <= 4096
+                }
+                if self._pending_panel_splitter_states:
+                    QTimer.singleShot(0, self.restore_panel_splitter_states)
             saved_language = state.get("language_preference")
             if isinstance(saved_language, str):
                 from ..i18n import normalize_language
@@ -179,6 +192,24 @@ class PersistenceMixin:
                     "port": saved_port,
                     "auth_mode": saved_auth_mode,
                     "allowed_origins": saved_origins,
+                }
+            saved_mcp = state.get("mcp_server", {})
+            if isinstance(saved_mcp, dict):
+                saved_mcp_port = saved_mcp.get("port", MCP_DEFAULT_PORT)
+                if type(saved_mcp_port) is not int or not 1 <= saved_mcp_port <= 65535:
+                    saved_mcp_port = MCP_DEFAULT_PORT
+                try:
+                    bind_host = validate_bind_host(saved_mcp.get("bind_host", "127.0.0.1"))
+                except (TypeError, ValueError):
+                    bind_host = "127.0.0.1"
+                saved_groups = saved_mcp.get("groups", list(MCP_GROUPS))
+                if not isinstance(saved_groups, (list, tuple, set)):
+                    saved_groups = list(MCP_GROUPS)
+                self.mcp_config = {
+                    "enabled": saved_mcp.get("enabled") is True,
+                    "port": saved_mcp_port,
+                    "bind_host": bind_host,
+                    "groups": [group for group in saved_groups if group in MCP_GROUPS],
                 }
             saved_sources = state.get("track_sources", [])
             if not isinstance(saved_sources, list):
@@ -368,7 +399,8 @@ class PersistenceMixin:
                 state.get("metadata_update_interval_seconds", 30), 30, 5, 3600)
             saved_edit_target = state.get("metadata_edit_default_target", "internal")
             self.metadata_edit_default_target = (
-                saved_edit_target if saved_edit_target in {"internal", "file"} else "internal")
+                saved_edit_target if isinstance(saved_edit_target, str)
+                and saved_edit_target in {"internal", "file"} else "internal")
             self.broadcast.set_metadata_update_preferences(
                 self.metadata_update_mode, self.metadata_update_interval_seconds)
             explorer_folder = state.get("explorer_folder", "")
@@ -404,7 +436,7 @@ class PersistenceMixin:
                         "Não foi possível restaurar a assinatura da fila do AutoDJ")
             self.autodj_panel.refresh_history()
             self.library_panel.refresh_history()
-        except (OSError, ValueError, TypeError, KeyError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             logging.getLogger("radiostudio").error(
                 "Não foi possível carregar dados salvos de %s: %s", STATE_FILE, exc)
             recovery_path = None
@@ -442,7 +474,21 @@ class PersistenceMixin:
         recording_folder = recording_config.get("folder", "")
         if not isinstance(recording_folder, str):
             recording_folder = ""
+        splitter_states = {}
+        for name, attribute in (("main", "main_splitter"),
+                                ("explorer", "explorer_splitter")):
+            splitter = getattr(self, attribute, None)
+            if splitter is None:
+                continue
+            try:
+                state_bytes = bytes(splitter.saveState())
+                if state_bytes:
+                    splitter_states[name] = base64.b64encode(state_bytes).decode("ascii")
+            except Exception:
+                logging.getLogger("radiostudio").exception(
+                    "Não foi possível salvar o tamanho do painel %s", name)
         data = {"tracks": self.tracks, "track_sources": self.track_sources,
+                "panel_splitter_states": splitter_states,
                 "recording": {
                     "folder": recording_folder,
                     "format": recording_format,
@@ -481,6 +527,13 @@ class PersistenceMixin:
                                   else "token"),
                     "allowed_origins": list(self.control_api_config.get(
                         "allowed_origins", [])),
+                },
+                "mcp_server": {
+                    "enabled": bool(getattr(self, "mcp_config", {}).get("enabled", False)),
+                    "port": int(getattr(self, "mcp_config", {}).get("port", MCP_DEFAULT_PORT)),
+                    "bind_host": str(getattr(self, "mcp_config", {}).get("bind_host", "127.0.0.1")),
+                    "groups": [group for group in getattr(self, "mcp_config", {}).get("groups", [])
+                               if group in MCP_GROUPS],
                 },
                 "language_preference": self.language_preference,
                 "broadcast_was_running": self.broadcast_was_running,
@@ -533,6 +586,24 @@ class PersistenceMixin:
                     "Não foi possível remover o arquivo temporário de configurações")
 
     @guarded
+    def restore_panel_splitter_states(self):
+        pending = getattr(self, "_pending_panel_splitter_states", {})
+        for name, attribute in (("main", "main_splitter"),
+                                ("explorer", "explorer_splitter")):
+            encoded = pending.get(name)
+            splitter = getattr(self, attribute, None)
+            if not encoded or splitter is None:
+                continue
+            try:
+                state_bytes = base64.b64decode(encoded, validate=True)
+                if state_bytes:
+                    splitter.restoreState(QByteArray(state_bytes))
+            except (ValueError, TypeError):
+                logging.getLogger("radiostudio").warning(
+                    "O tamanho salvo do painel %s foi ignorado por estar inválido", name)
+        self._pending_panel_splitter_states = {}
+
+    @guarded
     def closeEvent(self, event):
         if (not self.is_quitting and self.minimize_to_tray and self.tray_icon
                 and self.tray_icon.isVisible()):
@@ -550,6 +621,7 @@ class PersistenceMixin:
         self.save_state()
         cleanup_steps = [
             ("API REST", self.control_api.stop),
+            ("servidor MCP", self.mcp_server.stop),
             ("pré-escuta", self.preview_player.stop),
             ("decodificador da pré-escuta", self.preview_dialog.shutdown_fallback),
             ("cart wall", self.stop_all_carts),

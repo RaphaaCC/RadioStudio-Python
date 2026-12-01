@@ -9,6 +9,7 @@ import time
 import uuid
 import json
 import base64
+import math
 import re
 from dataclasses import fields, replace
 from contextlib import contextmanager
@@ -165,12 +166,19 @@ class MusicLibrary:
             return [dict(row) for row in db.execute("SELECT * FROM libraries ORDER BY name COLLATE NOCASE")]
 
     def add_library(self, name: str, root: str):
-        root_path = Path(root).expanduser().resolve()
+        root_text = str(root or "").strip()
+        if not root_text:
+            raise ValueError("Selecione uma pasta existente.")
+        root_path = Path(root_text).expanduser().resolve()
         if not root_path.is_dir():
             raise ValueError("Selecione uma pasta existente.")
         name = name.strip() or root_path.name or str(root_path)
         library_id = uuid.uuid4().hex
         with self._connect() as db:
+            root_key = audio_path_key(str(root_path))
+            if any(audio_path_key(row[0]) == root_key
+                   for row in db.execute("SELECT root FROM libraries")):
+                raise ValueError("Esta pasta já está indexada na Biblioteca.")
             db.execute("INSERT INTO libraries(id, name, root) VALUES(?, ?, ?)",
                        (library_id, name, str(root_path)))
         return library_id
@@ -475,6 +483,17 @@ class MusicLibrary:
         rows.sort(key=sort_key, reverse=bool(descending))
         return rows
 
+    def is_enabled_track_path(self, path):
+        """Check that a resolved catalog path is still in an enabled library."""
+        path = str(path or "")
+        if not path:
+            return False
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM tracks JOIN libraries ON libraries.id=tracks.library_id "
+                "WHERE tracks.path=? AND libraries.enabled=1 LIMIT 1", (path,)).fetchone()
+        return row is not None
+
     def unique_tags(self):
         with self._connect() as db:
             return [row[0] for row in db.execute(
@@ -482,7 +501,11 @@ class MusicLibrary:
 
     @staticmethod
     def _path_identity(path):
+        if path is None:
+            return "", ""
         value = str(Path(path).expanduser())
+        if not value.strip():
+            return "", ""
         try:
             resolved = str(Path(value).resolve())
         except OSError:
@@ -493,7 +516,7 @@ class MusicLibrary:
     def _json_object(raw, default=None):
         try:
             value = json.loads(raw or "{}")
-        except (TypeError, ValueError, json.JSONDecodeError):
+        except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
             value = None
         return value if isinstance(value, dict) else (default or {})
 
@@ -502,7 +525,12 @@ class MusicLibrary:
         if not key:
             return {"fields": {}, "custom_tags": {}, "cover_mime": "", "cover_data": None}
         with self._connect() as db:
-            row = db.execute("SELECT * FROM metadata_overrides WHERE path_key=?", (key,)).fetchone()
+            row = db.execute(
+                "SELECT fields_json,custom_tags_json,cover_mime,"
+                "CASE WHEN typeof(cover_data)='blob' AND length(cover_data)<=? "
+                "THEN cover_data ELSE NULL END AS cover_data "
+                "FROM metadata_overrides WHERE path_key=?",
+                (8 * 1024 * 1024, key)).fetchone()
         if row is None:
             return {"fields": {}, "custom_tags": {}, "cover_mime": "", "cover_data": None}
         return {"fields": self._json_object(row["fields_json"]),
@@ -579,14 +607,22 @@ class MusicLibrary:
             else:
                 text = text[:16384]
             selected[name] = text
-        for name in clear_fields or ():
+        if clear_fields is None:
+            clear_fields = ()
+        elif not isinstance(clear_fields, (list, tuple, set)):
+            raise ValueError("Os campos a limpar precisam ser uma lista.")
+        for name in clear_fields:
+            if not isinstance(name, str):
+                raise ValueError("O nome do campo a limpar é inválido.")
             if name in allowed:
                 selected[name] = ""
-        tags = self._validate_custom_tags(custom_tags or {})
+        tags = self._validate_custom_tags({} if custom_tags is None else custom_tags)
         if cover_data is not None:
+            if not isinstance(cover_data, (bytes, bytearray, memoryview)):
+                raise ValueError("Os dados da capa precisam ser binários.")
+            if not 0 < len(cover_data) <= 8 * 1024 * 1024:
+                raise ValueError("A capa está vazia ou excede o limite de 8 MB.")
             cover_data = bytes(cover_data)
-            if len(cover_data) > 8 * 1024 * 1024:
-                raise ValueError("A capa excede o limite de 8 MB.")
         if cover_data is not None and clear_cover:
             raise ValueError("Escolha uma capa ou a remoção da capa, não ambos.")
 
@@ -610,6 +646,7 @@ class MusicLibrary:
             after["cover_mime"] = ""
 
         embedded_before = self._file_metadata_snapshot(canonical_path) if target == "file" else None
+        pending_before = None
         wrote_file = False
         if target == "file" and not active:
             write_embedded_metadata(canonical_path, selected, tags if custom_tags is not None else {},
@@ -635,6 +672,17 @@ class MusicLibrary:
                 pending = db.execute(
                     "SELECT * FROM pending_tag_writes WHERE path_key=?", (key,)
                 ).fetchone()
+                if pending is not None:
+                    pending_before = {
+                        "fields_json": pending["fields_json"],
+                        "custom_tags_json": pending["custom_tags_json"],
+                        "cover_mime": pending["cover_mime"],
+                        "cover_data": (base64.b64encode(bytes(pending["cover_data"])).decode("ascii")
+                                       if pending["cover_data"] is not None else None),
+                        "clear_cover": bool(pending["clear_cover"]),
+                        "preserve_overlay": bool(pending["preserve_overlay"]),
+                        "queued_at": float(pending["queued_at"]),
+                    }
                 pending_fields = self._json_object(pending["fields_json"]) if pending else {}
                 pending_fields.update(selected)
                 pending_tags = self._json_object(pending["custom_tags_json"]) if pending else {}
@@ -669,6 +717,8 @@ class MusicLibrary:
             before_snapshot["written_fields"] = list(selected)
             before_snapshot["written_custom_tags"] = list(tags if custom_tags is not None else ())
             before_snapshot["cover_touched"] = bool(cover_data is not None or clear_cover)
+            if active:
+                before_snapshot["pending_write"] = pending_before
         with self._connect() as db:
             db.execute("""INSERT INTO metadata_overrides(path_key,path,fields_json,
                 custom_tags_json,cover_mime,cover_data,updated_at) VALUES(?,?,?,?,?,?,?)
@@ -725,17 +775,36 @@ class MusicLibrary:
 
     def undo_metadata(self, path, *, active=False):
         key, _canonical = self._path_identity(path)
+        if not key:
+            raise ValueError("O caminho da faixa é inválido.")
         with self._connect() as db:
             row = db.execute("SELECT * FROM metadata_history WHERE path_key=? ORDER BY id DESC LIMIT 1",
                              (key,)).fetchone()
             if row is None:
                 return False
             before = self._json_object(row["before_json"])
-            pending = db.execute("SELECT 1 FROM pending_tag_writes WHERE path_key=?", (key,)).fetchone()
+            pending = db.execute("SELECT * FROM pending_tag_writes WHERE path_key=?", (key,)).fetchone()
         embedded = before.get("embedded") if row["target"] == "file" else None
         if row["target"] == "file" and pending:
             with self._connect() as db:
-                db.execute("DELETE FROM pending_tag_writes WHERE path_key=?", (key,))
+                previous_pending = before.get("pending_write")
+                if isinstance(previous_pending, dict):
+                    try:
+                        cover_data = (base64.b64decode(previous_pending.get("cover_data"), validate=True)
+                                      if previous_pending.get("cover_data") else None)
+                    except (ValueError, base64.binascii.Error):
+                        cover_data = None
+                    db.execute("""UPDATE pending_tag_writes SET fields_json=?,custom_tags_json=?,
+                        cover_mime=?,cover_data=?,clear_cover=?,preserve_overlay=?,queued_at=?
+                        WHERE path_key=?""",
+                        (str(previous_pending.get("fields_json", "{}")),
+                         str(previous_pending.get("custom_tags_json", "{}")),
+                         str(previous_pending.get("cover_mime", "") or ""), cover_data,
+                         int(bool(previous_pending.get("clear_cover"))),
+                         int(bool(previous_pending.get("preserve_overlay"))),
+                         float(previous_pending.get("queued_at", time.time())), key))
+                else:
+                    db.execute("DELETE FROM pending_tag_writes WHERE path_key=?", (key,))
         elif row["target"] == "file" and isinstance(embedded, dict):
             cover = embedded.get("cover_data")
             try:
@@ -750,6 +819,31 @@ class MusicLibrary:
             tags_to_restore = {str(name): embedded.get("custom_tags", {}).get(name, "")
                                for name in written_tags}
             clear_cover = bool(before.get("cover_touched") and cover is None)
+            previous_pending = before.get("pending_write")
+            if isinstance(previous_pending, dict):
+                # The pending write may have completed after this edit was
+                # recorded. When undoing now, restore values from the earlier
+                # queued edit for fields both edits touched, rather than the
+                # older file snapshot captured before either edit.
+                previous_fields = self._json_object(previous_pending.get("fields_json"))
+                fields_to_restore.update({name: previous_fields[name] for name in written_fields
+                                          if name in previous_fields})
+                previous_tags = self._json_object(previous_pending.get("custom_tags_json"))
+                tags_to_restore.update({str(name): previous_tags[name] for name in written_tags
+                                        if name in previous_tags})
+                previous_cover = previous_pending.get("cover_data")
+                if previous_cover or previous_pending.get("clear_cover"):
+                    try:
+                        cover = (base64.b64decode(previous_cover, validate=True)
+                                 if previous_cover else None)
+                    except (ValueError, base64.binascii.Error):
+                        cover = None
+                    clear_cover = bool(previous_pending.get("clear_cover"))
+                    cover_mime = str(previous_pending.get("cover_mime", "") or "")
+                else:
+                    cover_mime = embedded.get("cover_mime", "")
+            else:
+                cover_mime = embedded.get("cover_mime", "")
             if active:
                 with self._connect() as db:
                     db.execute("""INSERT INTO pending_tag_writes(path_key,path,fields_json,
@@ -761,11 +855,11 @@ class MusicLibrary:
                         queued_at=excluded.queued_at""",
                         (key, row["path"], json.dumps(fields_to_restore, ensure_ascii=False),
                          json.dumps(tags_to_restore, ensure_ascii=False),
-                         embedded.get("cover_mime", ""), cover, int(clear_cover), 1, time.time()))
+                         cover_mime, cover, int(clear_cover), 1, time.time()))
             else:
                 from .embedded_metadata import write_embedded_metadata
                 write_embedded_metadata(row["path"], fields_to_restore, tags_to_restore,
-                                        cover_data=cover, cover_mime=embedded.get("cover_mime", ""),
+                                        cover_data=cover, cover_mime=cover_mime,
                                         clear_cover=clear_cover)
         cover = before.get("cover_data")
         try:
@@ -789,18 +883,31 @@ class MusicLibrary:
     def pending_file_tag_writes(self):
         with self._connect() as db:
             return [dict(row) for row in db.execute(
-                "SELECT * FROM pending_tag_writes ORDER BY queued_at")]
+                "SELECT path_key,path,queued_at FROM pending_tag_writes ORDER BY queued_at")]
 
     def complete_pending_file_tag_write(self, path):
         key, _canonical = self._path_identity(path)
+        if not key:
+            raise ValueError("O caminho da faixa é inválido.")
         with self._connect() as db:
-            row = db.execute("SELECT * FROM pending_tag_writes WHERE path_key=?", (key,)).fetchone()
+            row = db.execute(
+                "SELECT path,fields_json,custom_tags_json,cover_mime,clear_cover,"
+                "preserve_overlay,"
+                "CASE WHEN typeof(cover_data)='blob' AND length(cover_data) BETWEEN 1 AND ? "
+                "THEN cover_data ELSE NULL END AS cover_data,"
+                "CASE WHEN cover_data IS NOT NULL AND "
+                "(typeof(cover_data)!='blob' OR length(cover_data)<1 OR length(cover_data)>?) "
+                "THEN 1 ELSE 0 END AS cover_invalid "
+                "FROM pending_tag_writes WHERE path_key=?",
+                (8 * 1024 * 1024, 8 * 1024 * 1024, key)).fetchone()
         if row is None:
             return False
+        if row["cover_invalid"]:
+            raise ValueError("A capa está vazia ou excede o limite de 8 MB.")
         from .embedded_metadata import write_embedded_metadata
         write_embedded_metadata(row["path"], self._json_object(row["fields_json"]),
                                 self._json_object(row["custom_tags_json"]),
-                                cover_data=bytes(row["cover_data"]) if row["cover_data"] else None,
+                                cover_data=bytes(row["cover_data"]) if row["cover_data"] is not None else None,
                                 cover_mime=row["cover_mime"],
                                 clear_cover=bool(row["clear_cover"]))
         with self._connect() as db:
@@ -865,13 +972,15 @@ class MusicLibrary:
     def refresh_indexed_metadata(self, path):
         """Refresh rows after an embedded tag replacement without rescanning folders."""
         from .track_metadata import read_track_metadata
+        key, canonical = self._path_identity(path)
+        if not key:
+            return
         metadata = read_track_metadata(path)
         try:
             info = Path(path).stat()
             mtime_ns, size = info.st_mtime_ns, info.st_size
         except OSError:
             return
-        key, canonical = self._path_identity(path)
         with self._connect() as db:
             override_row = db.execute("SELECT fields_json FROM metadata_overrides WHERE path_key=?",
                                       (key,)).fetchone()
@@ -916,8 +1025,16 @@ class MusicLibrary:
             raise ValueError("Informe um nome para a coleção.")
         if kind not in {"manual", "smart"}:
             raise ValueError("O tipo da coleção é inválido.")
+        if kind == "manual" and (paths is None or isinstance(paths, (str, bytes))):
+            raise ValueError("As faixas da coleção precisam ser uma lista de caminhos.")
         collection_id = str(collection_id or uuid.uuid4().hex)
         now = time.time()
+        members = []
+        if kind == "manual":
+            for path in paths:
+                path_key, canonical_path = self._path_identity(path)
+                if path_key:
+                    members.append((collection_id, path_key, canonical_path))
         with self._connect() as db:
             db.execute("""INSERT INTO library_collections(id,name,kind,criteria_json,created_at,updated_at)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,
@@ -926,11 +1043,13 @@ class MusicLibrary:
             if kind == "manual":
                 db.execute("DELETE FROM collection_tracks WHERE collection_id=?", (collection_id,))
                 db.executemany("INSERT OR IGNORE INTO collection_tracks(collection_id,path_key,path) VALUES(?,?,?)",
-                               [(collection_id, *self._path_identity(path)) for path in paths])
+                               members)
         return collection_id
 
     def add_tracks_to_collection(self, collection_id, paths):
         """Add manual-collection members without replacing hidden or unavailable entries."""
+        if paths is None or isinstance(paths, (str, bytes)):
+            raise ValueError("As faixas da coleção precisam ser uma lista de caminhos.")
         collection_id = str(collection_id)
         members = []
         for path in paths:
@@ -959,6 +1078,10 @@ class MusicLibrary:
 
     def set_track_tags(self, path, tags):
         key, canonical = self._path_identity(path)
+        if not key:
+            raise ValueError("O caminho da faixa é inválido.")
+        if not isinstance(tags, (list, tuple, set)):
+            raise ValueError("As etiquetas da faixa precisam ser uma lista.")
         normalized = list(dict.fromkeys(str(tag).strip()[:80] for tag in tags
                                         if str(tag).strip()))
         with self._connect() as db:
@@ -978,8 +1101,13 @@ class MusicLibrary:
 
     def save_rotation_group(self, name, weight=1.0, group_id=None):
         name = str(name or "").strip()
-        weight = float(weight)
-        if not name or not 0 < weight <= 100:
+        if isinstance(weight, bool):
+            raise ValueError("O peso precisa ser um número entre 0 e 100.")
+        try:
+            weight = float(weight)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("O peso precisa ser um número entre 0 e 100.") from exc
+        if not name or not math.isfinite(weight) or not 0 < weight <= 100:
             raise ValueError("Informe nome e peso entre 0 e 100.")
         group_id = str(group_id or uuid.uuid4().hex)
         with self._connect() as db:
@@ -994,6 +1122,10 @@ class MusicLibrary:
 
     def set_track_rotation_groups(self, path, group_ids):
         key, canonical = self._path_identity(path)
+        if not key:
+            raise ValueError("O caminho da faixa é inválido.")
+        if not isinstance(group_ids, (list, tuple, set)):
+            raise ValueError("Os grupos da faixa precisam ser uma lista.")
         ids = list(dict.fromkeys(str(value) for value in group_ids))
         with self._connect() as db:
             db.execute("DELETE FROM track_rotation_groups WHERE path_key=?", (key,))
@@ -1069,10 +1201,18 @@ class MusicLibrary:
         return [dict(track, rotation_weight=weight) for track, weight in selected.values()]
 
     def record_play(self, metadata, played_at=None):
+        if played_at is None:
+            played_at = time.time()
+        try:
+            played_at = float(played_at)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("O horário de reprodução é inválido.") from exc
+        if not math.isfinite(played_at):
+            raise ValueError("O horário de reprodução é inválido.")
         with self._connect() as db:
             db.execute("""INSERT INTO play_history(played_at, path, title, artist, album,
                 albumartist, genre, year, composer, duration) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                       (float(played_at or time.time()), metadata.path, metadata.title, metadata.artist,
+                       (played_at, metadata.path, metadata.title, metadata.artist,
                         metadata.album, metadata.albumartist, metadata.genre, metadata.year,
                         metadata.composer, metadata.duration))
             self._plays_since_prune += 1
@@ -1088,12 +1228,23 @@ class MusicLibrary:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM play_history ORDER BY played_at DESC, id DESC LIMIT ?", (int(limit),))]
 
-    def history_after_id(self, after_id, limit=1000):
+    def recent_history_with_cursor(self, limit=500):
+        """Read the recent page and its incremental high-water mark atomically."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            cursor = int(db.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM play_history").fetchone()[0] or 0)
+            rows = [dict(row) for row in db.execute(
+                "SELECT * FROM play_history ORDER BY played_at DESC, id DESC LIMIT ?",
+                (int(limit),))]
+        return rows, cursor
+
+    def history_after_id(self, after_id, limit=1000, *, order_by_id=False):
         """Fetch newly inserted history without copying the full recent page."""
+        ordering = "id ASC" if order_by_id else "played_at DESC, id DESC"
         with self._connect() as db:
             return [dict(row) for row in db.execute(
-                "SELECT * FROM play_history WHERE id>? "
-                "ORDER BY played_at DESC, id DESC LIMIT ?",
+                f"SELECT * FROM play_history WHERE id>? ORDER BY {ordering} LIMIT ?",
                 (max(0, int(after_id)), max(1, int(limit))))]
 
     def latest_track_plays(self, path_window_seconds=None,

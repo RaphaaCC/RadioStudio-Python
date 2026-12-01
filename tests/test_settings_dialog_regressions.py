@@ -229,6 +229,33 @@ class SettingsDialogRegressionTests(unittest.TestCase):
             dialog.deleteLater()
             self.app.processEvents()
 
+    def test_mcp_settings_default_off_expose_groups_and_keep_token_out_of_config(self):
+        from radiostudio.services.mcp_server import MCP_GROUPS
+
+        dialog = SettingsDialog(
+            "", "", True, DEFAULT_STATION_METADATA,
+            mcp_config={"enabled": False, "port": 8092,
+                        "bind_host": "127.0.0.1", "groups": list(MCP_GROUPS)})
+        try:
+            self.assertFalse(dialog.mcp_enabled.isChecked())
+            self.assertEqual(dialog.mcp_settings(), {
+                "enabled": False, "port": 8092, "bind_host": "127.0.0.1",
+                "groups": list(MCP_GROUPS),
+            })
+            dialog.mcp_enabled.setChecked(True)
+            credentials = dialog.mcp_credentials()
+            self.assertTrue(credentials["token_changed"])
+            self.assertGreaterEqual(len(credentials["token"]), 32)
+            self.assertNotIn(credentials["token"], repr(dialog.mcp_settings()))
+            dialog.mcp_bind_host.setText("8.8.8.8")
+            with patch("radiostudio.ui.settings_dialog.show_warning") as warning:
+                dialog.accept()
+            self.assertIn("local ou privado", warning.call_args.args[2])
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            self.app.processEvents()
+
     def test_restart_keeps_the_original_python_module_launcher(self):
         original_arguments = [sys.executable, "-m", "radiostudio"]
         with patch.object(sys, "orig_argv", original_arguments, create=True), \

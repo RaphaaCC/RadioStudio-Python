@@ -3,6 +3,7 @@
 import logging
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QProcess, QThreadPool, Signal
@@ -17,6 +18,7 @@ from ..services.process_priority import apply_process_priority
 from ..services.control_api import (
     get_api_basic_credentials, get_api_token, set_api_basic_credentials, set_api_token,
 )
+from ..services.mcp_server import get_mcp_token, set_mcp_token
 
 
 class _BackupSignals(QObject):
@@ -41,6 +43,19 @@ class _BackupWorker(QRunnable):
 
 
 class SettingsControllerMixin:
+    def _mcp_library_operation_lock(self):
+        server = getattr(self, "mcp_server", None)
+        return getattr(server, "library_operation_lock", nullcontext())
+
+    def _library_database_operation_in_progress(self) -> bool:
+        library_panel = getattr(self, "library_panel", None)
+        autodj_panel = getattr(self, "autodj_panel", None)
+        return bool(getattr(library_panel, "_scanning", set())
+                    or getattr(autodj_panel, "scanning_libraries", set())
+                    or getattr(library_panel, "_workers", set())
+                    or getattr(library_panel, "_writing_tags", False)
+                    or getattr(library_panel, "_metadata_operation_running", False))
+
     def _confirm_language_restart(self, dialog, previous_preference: str) -> bool:
         selected_preference = dialog.language_preference.currentData()
         if selected_preference == previous_preference:
@@ -93,15 +108,17 @@ class SettingsControllerMixin:
         api_username = ""
         api_password_configured = False
         api_token = ""
+        mcp_token = ""
         try:
             basic_credentials = get_api_basic_credentials()
             if basic_credentials:
                 api_username = basic_credentials[0]
                 api_password_configured = True
             api_token = get_api_token() or ""
+            mcp_token = get_mcp_token() or ""
         except Exception:
             logging.getLogger("radiostudio").warning(
-                "Não foi possível consultar as credenciais salvas da API REST")
+                "Não foi possível consultar as credenciais salvas da API REST ou do MCP")
         dialog = SettingsDialog(self.main_device_key, self.preview_device_key,
                                 self.local_master_enabled, self.station_metadata,
                                 current_track, self,
@@ -155,6 +172,9 @@ class SettingsControllerMixin:
                                 control_api_username=api_username,
                                 control_api_password_configured=api_password_configured,
                                 control_api_token=api_token,
+                                mcp_config=self.mcp_config,
+                                mcp_token=mcp_token,
+                                mcp_running=self.mcp_server.running,
                                 metadata_edit_default_target=self.metadata_edit_default_target)
         self._active_settings_dialog = dialog
         if dialog.exec() != QDialog.Accepted:
@@ -170,6 +190,8 @@ class SettingsControllerMixin:
                                self.backup_interval_seconds)
         new_control_api_config = dialog.control_api_settings()
         new_control_api_credentials = dialog.control_api_credentials()
+        new_mcp_config = dialog.mcp_settings()
+        new_mcp_credentials = dialog.mcp_credentials()
         (self.main_device_key, self.preview_device_key,
          self.local_master_enabled, self.station_metadata,
          self.metadata_update_mode, self.metadata_update_interval_seconds,
@@ -194,6 +216,7 @@ class SettingsControllerMixin:
          self.language_preference,
          self.metadata_edit_default_target) = dialog.values()
         self.control_api_config = new_control_api_config
+        self.mcp_config = new_mcp_config
         api_credentials_saved = True
         try:
             if (self.control_api_config.get("auth_mode") == "basic"
@@ -212,6 +235,18 @@ class SettingsControllerMixin:
             show_warning(
                 self, translate("API REST"),
                 translate("Não foi possível salvar as credenciais da API REST no gerenciador de credenciais do sistema."))
+        mcp_credentials_saved = True
+        try:
+            if new_mcp_credentials["token_changed"]:
+                set_mcp_token(new_mcp_credentials["token"])
+        except Exception:
+            mcp_credentials_saved = False
+            self.mcp_config["enabled"] = False
+            logging.getLogger("radiostudio").warning(
+                "Não foi possível salvar o token MCP no Gerenciador de Credenciais")
+            show_warning(
+                self, translate("Servidor MCP"),
+                translate("Não foi possível salvar o token MCP no gerenciador de credenciais do sistema."))
         try:
             save_language_preference(LANGUAGE_FILE, self.language_preference)
         except OSError:
@@ -265,6 +300,11 @@ class SettingsControllerMixin:
             show_warning(
                 self, translate("API REST"),
                 translate("A API REST não iniciou. Verifique a porta e as credenciais."))
+        mcp_started, _mcp_error = self._configure_mcp_server()
+        if (mcp_credentials_saved and self.mcp_config.get("enabled") and not mcp_started):
+            show_warning(
+                self, translate("Servidor MCP"),
+                translate("O servidor MCP não iniciou. Verifique o endereço, a porta, o token e as ferramentas permitidas."))
         if restart_for_language_change:
             self.broadcast_was_running = bool(self.broadcast.running)
         self.save_state()
@@ -358,7 +398,7 @@ class SettingsControllerMixin:
                 self, translate("Backup em andamento"),
                 translate("Aguarde a criação do backup atual terminar antes de importar outro."))
             return
-        if (getattr(getattr(self, "library_panel", None), "_scanning", set())
+        if (self._library_database_operation_in_progress()
                 or getattr(self, "_autodj_fill_worker", None) is not None):
             show_warning(
                 self, translate("Biblioteca em uso"),
@@ -366,16 +406,18 @@ class SettingsControllerMixin:
             return
         self.save_state()
         try:
-            result = import_backup(backup_file, STATE_FILE, MUSIC_LIBRARY_FILE,
-                                   APP_DIR / "recovery")
+            with self._mcp_library_operation_lock():
+                result = import_backup(backup_file, STATE_FILE, MUSIC_LIBRARY_FILE,
+                                       APP_DIR / "recovery")
         except (BackupError, OSError) as exc:
             show_warning(self, translate("Importar configurações"), translate(str(exc)))
             return
         if not self._restart_application():
             rollback_succeeded = True
             try:
-                restore_preserved_profile(result.recovery_directory, STATE_FILE,
-                                          MUSIC_LIBRARY_FILE)
+                with self._mcp_library_operation_lock():
+                    restore_preserved_profile(result.recovery_directory, STATE_FILE,
+                                              MUSIC_LIBRARY_FILE)
             except Exception:
                 rollback_succeeded = False
                 logging.getLogger("radiostudio").exception(
@@ -402,7 +444,7 @@ class SettingsControllerMixin:
                 self, translate("Backup em andamento"),
                 translate("Aguarde a criação do backup terminar antes de reparar o banco de dados."))
             return
-        if (getattr(getattr(self, "library_panel", None), "_scanning", set())
+        if (self._library_database_operation_in_progress()
                 or getattr(self, "_autodj_fill_worker", None) is not None):
             show_warning(
                 self, translate("Biblioteca em uso"),
@@ -424,8 +466,9 @@ class SettingsControllerMixin:
         backup_directory = Path(self.backup_directory) if self.backup_directory else APP_DIR / "backups"
         self.save_state()
         try:
-            result = repair_database(MUSIC_LIBRARY_FILE, backup_directory,
-                                     APP_DIR / "recovery", STATE_FILE)
+            with self._mcp_library_operation_lock():
+                result = repair_database(MUSIC_LIBRARY_FILE, backup_directory,
+                                         APP_DIR / "recovery", STATE_FILE)
         except (BackupError, OSError) as exc:
             show_critical(self, translate("Banco de dados"), translate(str(exc)))
             return

@@ -318,6 +318,22 @@ class BroadcastStartupTests(unittest.TestCase):
         self.assertEqual(sock.sent[0], b"secret\n")
         self.assertIn(b"icy-name:Test", sock.sent[1])
 
+    def test_shoutcast_metadata_cannot_inject_protocol_headers(self):
+        sock = _FragmentedSocket(b"OK2\n")
+        sink = RemoteSink({"kind": "shoutcast", "host": "localhost", "port": 8000,
+                           "stream_id": 1, "station": "Test\r\nicy-pub:1",
+                           "genre": "Pop\nicy-br:320", "url": "https://radio.example/\r\nX:1",
+                           "bitrate": 128}, "secret")
+        with patch("radiostudio.services.broadcast.socket.create_connection", return_value=sock):
+            sink.connect()
+
+        headers = sock.sent[1]
+        self.assertIn(b"icy-name:Test icy-pub:1\n", headers)
+        self.assertIn(b"icy-genre:Pop icy-br:320\n", headers)
+        self.assertIn(b"icy-url:https://radio.example/ X:1\n", headers)
+        self.assertNotIn(b"\nicy-pub:1\n", headers)
+        self.assertNotIn(b"\nicy-br:320\n", headers)
+
     def test_listener_count_builds_valid_urls_for_ipv6_hosts(self):
         class Response:
             def __enter__(self):

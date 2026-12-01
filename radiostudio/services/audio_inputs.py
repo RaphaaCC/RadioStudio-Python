@@ -464,8 +464,20 @@ class AudioInputController(QObject):
                 written = self.monitor_io.write(bytes(self.monitor_pending[:to_write]))
                 if written > 0:
                     del self.monitor_pending[:written]
-            if len(self.monitor_pending) > SAMPLE_RATE * CHANNELS * 4:
-                del self.monitor_pending[:-SAMPLE_RATE * CHANNELS * 2]
+            output_bytes_per_second = self.monitor_format.sampleRate() * frame_bytes
+            max_pending_bytes = output_bytes_per_second * 2
+            if len(self.monitor_pending) > max_pending_bytes:
+                # Drop stale monitor audio in complete frames. The preferred
+                # output format may have more channels or wider samples than
+                # the 44.1 kHz stereo master, so calculate the two-second
+                # backlog limit in the actual device format. A fixed master
+                # byte budget can otherwise retain many seconds on a low-rate
+                # device or discard too much on a high-rate device.
+                keep_bytes = output_bytes_per_second
+                drop_bytes = max(0, len(self.monitor_pending) - keep_bytes)
+                drop_bytes -= drop_bytes % frame_bytes
+                if drop_bytes:
+                    del self.monitor_pending[:drop_bytes]
         except Exception as exc:
             logging.getLogger("radiostudio").exception("Falha ao monitorar entradas de áudio")
             self._report_monitor_error(f"Escuta local interrompida: {exc}")

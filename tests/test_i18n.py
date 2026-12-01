@@ -226,6 +226,16 @@ class TranslationCatalogTests(unittest.TestCase):
             if locale != "pt_BR":
                 self.assertNotIn("Saídas externas", message)
 
+    def test_translation_values_cannot_rewrite_other_placeholders(self):
+        from radiostudio.i18n import _substitute_template_values
+
+        source_pattern = re.compile(r"^(?P<slot0>.*?) / (?P<slot1>.*?)$")
+        match = source_pattern.fullmatch("literal {second} / actual name")
+        self.assertEqual(
+            _substitute_template_values("{first} | {second}", match, ("first", "second")),
+            "literal {second} | actual name",
+        )
+
     def test_discord_connection_statuses_are_translated_in_every_catalog(self):
         connected = "Discord conectado; Rich Presence registrada."
         waiting = "Discord conectado; Rich Presence aguardando reprodução."

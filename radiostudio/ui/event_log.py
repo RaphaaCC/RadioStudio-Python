@@ -9,6 +9,10 @@ from ..i18n import translate
 from .icons import ui_icon
 
 
+MAX_EVENT_MESSAGE_CHARS = 8192
+MAX_EVENT_LOG_READ_BYTES = 2_100_000
+
+
 class EventLogMixin:
     @guarded
     def append_event_row(self, timestamp: str, kind: str, message: str):
@@ -60,15 +64,46 @@ class EventLogMixin:
     @guarded
     def load_event_log(self):
         path = APP_DIR / "events.jsonl"
-        if not path.is_file():
+        rotated_paths = [path.with_name(path.name + f".{index}")
+                         for index in range(4, 0, -1)]
+        if not path.is_file() and not any(item.is_file() for item in rotated_paths):
             return
         try:
-            with path.open("r", encoding="utf-8") as source:
-                for line in deque(source, maxlen=MAX_LOG_ROWS):
+            for log_path in (*rotated_paths, path):
+                if not log_path.is_file():
+                    continue
+                try:
+                    with log_path.open("rb") as source:
+                        source.seek(0, os.SEEK_END)
+                        start = max(0, source.tell() - MAX_EVENT_LOG_READ_BYTES)
+                        source.seek(start)
+                        tail = source.read(MAX_EVENT_LOG_READ_BYTES)
+                except OSError:
+                    logging.getLogger("radiostudio").warning(
+                        "Não foi possível ler o segmento %s do histórico de eventos",
+                        log_path.name, exc_info=True)
+                    continue
+                if start:
+                    # The first bytes can begin in the middle of a UTF-8 record.
+                    _partial, separator, tail = tail.partition(b"\n")
+                    if not separator:
+                        tail = b""
+                for line in deque(tail.splitlines(), maxlen=MAX_LOG_ROWS):
                     try:
-                        entry = json.loads(line)
-                        self.append_event_row(entry["time"], entry["kind"], entry["message"])
-                    except (ValueError, KeyError, TypeError):
+                        entry = json.loads(line.decode("utf-8"))
+                        if not isinstance(entry, dict):
+                            continue
+                        timestamp = entry.get("time")
+                        kind = entry.get("kind")
+                        message = entry.get("message")
+                        if not all(isinstance(value, str)
+                                   for value in (timestamp, kind, message)):
+                            continue
+                        if len(timestamp) > 128 or len(kind) > 64:
+                            continue
+                        self.append_event_row(timestamp, kind,
+                                              message[:MAX_EVENT_MESSAGE_CHARS])
+                    except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
                         continue
         except OSError:
             logging.getLogger("radiostudio").exception(
@@ -77,6 +112,9 @@ class EventLogMixin:
     @guarded
     def log_event(self, kind: str, message: str):
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        message = str(message)
+        if len(message) > MAX_EVENT_MESSAGE_CHARS:
+            message = message[:MAX_EVENT_MESSAGE_CHARS] + "…"
         self.append_event_row(timestamp, kind, message)
         try:
             APP_DIR.mkdir(parents=True, exist_ok=True)

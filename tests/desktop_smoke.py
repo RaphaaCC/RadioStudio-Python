@@ -33,6 +33,11 @@ def main():
             window.show()
             app.processEvents()
             assert window.isVisible()
+            window.main_splitter.setSizes([230, 640, 360])
+            window.explorer_splitter.setSizes([280, 190])
+            app.processEvents()
+            saved_main_sizes = window.main_splitter.sizes()
+            saved_explorer_sizes = window.explorer_splitter.sizes()
             dialog = SettingsDialog("", "", True, DEFAULT_STATION_METADATA, parent=window)
             dialog.show()
             app.processEvents()
@@ -41,12 +46,23 @@ def main():
             dialog.reject()
             app.processEvents()
             assert not dialog.isVisible()
+
         finally:
             window.request_exit()
             app.processEvents()
         assert not window.isVisible()
         assert STATE_FILE.is_file()
-        print("desktop startup, settings cancellation, profile save and shutdown: OK")
+
+        reopened = RadioStudio()
+        try:
+            reopened.show()
+            app.processEvents()
+            assert reopened.main_splitter.sizes() == saved_main_sizes
+            assert reopened.explorer_splitter.sizes() == saved_explorer_sizes
+        finally:
+            reopened.request_exit()
+            app.processEvents()
+        print("desktop startup, splitter restore, settings, profile save and shutdown: OK")
 
 
 if __name__ == "__main__":

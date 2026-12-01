@@ -44,6 +44,7 @@ class _AutoDJFillWorker(QRunnable):
                 sources = [
                     dict(source) for source in sources
                     if isinstance(source, dict)
+                    and isinstance(source.get("type"), str)
                     and source.get("type") in {"library", "collection", "group", "tag"}
                     and str(source.get("id", "")).strip()
                 ]
@@ -143,6 +144,7 @@ class AutoDJControllerMixin:
         sources = [
             source for source in sources
             if isinstance(source, dict)
+            and isinstance(source.get("type"), str)
             and source.get("type") in {"library", "collection", "group", "tag"}
             and str(source.get("id", "")).strip()
         ]
@@ -205,6 +207,14 @@ class AutoDJControllerMixin:
 
         if getattr(self, "_autodj_fill_worker", None) is not None:
             if force or bypass_throttle:
+                # A catalog/source edit can leave the program signature and
+                # queue unchanged while this worker still holds old track
+                # rows. Reject its result instead of briefly committing a
+                # queue built from the stale snapshot.
+                if self.autodj_last_signature is None:
+                    request = getattr(self, "_autodj_fill_request", None)
+                    if request is not None:
+                        request["source_invalidated"] = True
                 self._autodj_fill_pending_again = True
             return
 
@@ -245,6 +255,7 @@ class AutoDJControllerMixin:
         selected_sources = [
             source for source in selected_sources
             if isinstance(source, dict)
+            and isinstance(source.get("type"), str)
             and source.get("type") in {"library", "collection", "group", "tag"}
             and str(source.get("id", "")).strip()
         ]
@@ -330,7 +341,8 @@ class AutoDJControllerMixin:
             signature_matches = self.current_autodj_signature() == request["signature"]
         except Exception:
             signature_matches = False
-        if not (config_matches and queue_matches and signature_matches):
+        if not (config_matches and queue_matches and signature_matches
+                and not request.get("source_invalidated")):
             old_index = request["current_index"]
             old_current = (request["tracks"][old_index]
                            if 0 <= old_index < len(request["tracks"]) else "")

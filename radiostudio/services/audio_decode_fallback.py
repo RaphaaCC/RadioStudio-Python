@@ -81,7 +81,11 @@ class AudioDecodeFallback(QObject):
             self._finish(player, job, -1, job["process"].errorString())
 
     def _finish(self, player, job, exit_code: int, error: str = "") -> None:
-        self._running_processes.pop(id(job["process"]), None)
+        # Failed-to-start/error and finished signals can race. Only the first
+        # completion owns cleanup; a duplicate callback must not delete a WAV
+        # that the player has already begun using.
+        if self._running_processes.pop(id(job["process"]), None) is None:
+            return
         if self._jobs.get(player) is not job:
             self._remove_file(job["output"])
             job["process"].deleteLater()
